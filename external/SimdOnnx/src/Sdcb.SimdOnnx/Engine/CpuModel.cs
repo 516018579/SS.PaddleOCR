@@ -39,6 +39,7 @@ internal sealed class CpuModel
         _capacity = Math.Max(1, capacity);
         _packs = packs ?? new CpuKernels.Cache();
         Root = this;
+        Kernels.PreJit.Start();   // once per process, in the background
     }
 
     /// <summary>The model.</summary>
@@ -151,6 +152,20 @@ internal sealed unsafe class CpuSession : IDisposable
     /// or channels-last with <see cref="CompileOptions.PhysicalIo"/>).</summary>
     public Span<float> Input => _arena == 0 ? [] : new Span<float>((float*)_arena, _volume);
 
+    /// <summary>Number of graph inputs (<see cref="GetInput(int)"/>); 1 for OCR models, PaddleX layout
+    /// models also take <c>im_shape</c> / <c>scale_factor</c>.</summary>
+    public int InputCount => Bind(null).InputCount;
+
+    /// <summary>The writable window of graph input <paramref name="index"/> (graph order; 0 is
+    /// <see cref="Input"/>), bound for the current shape.</summary>
+    public Span<float> GetInput(int index) => Bind(null).GetInput(index);
+
+    /// <summary>Logical shape of graph input <paramref name="index"/> for the current shape.</summary>
+    public int[] GetInputShape(int index) => Bind(null).GetInputShape(index);
+
+    /// <summary>Name of graph input <paramref name="index"/>.</summary>
+    public string GetInputName(int index) => Bind(null).GetInputName(index);
+
     /// <summary>Binds <paramref name="inputShape"/> (no-op when already bound). The input buffer keeps
     /// what was written to it when the arena has to grow later.</summary>
     public void Reshape(ReadOnlySpan<int> inputShape) => Reshape(inputShape, prepare: null);
@@ -178,8 +193,8 @@ internal sealed unsafe class CpuSession : IDisposable
         ExecPlan? plan = m?.Plan(inputShape);   // compiled first: one arena size covers input and plan
         _shape = inputShape.ToArray();
         _volume = checked((int)volume);
-        _bound = [];
         long need = Math.Max(Math.Max(plan?.ArenaFloats ?? 0, volume) * sizeof(float), 64);
+        Unbind();
         if (need > _arenaBytes) Grow(need);
         if (m is not null) Bind(m);
     }
@@ -197,6 +212,19 @@ internal sealed unsafe class CpuSession : IDisposable
     /// <summary>Output shape of <paramref name="variant"/> (default: <see cref="Model"/>) for the current
     /// input shape; compiles and binds the plan, so a following <see cref="Run"/> starts at once.</summary>
     public int[] OutputShape(CpuModel? variant = null) => (int[])Bind(variant).OutputShape.Clone();
+
+    /// <summary>Number of graph outputs of <paramref name="variant"/> (default: <see cref="Model"/>).</summary>
+    public int OutputCount(CpuModel? variant = null) => Bind(variant).OutputCount;
+
+    /// <summary>Graph output <paramref name="index"/> of the last <see cref="Run"/> of <paramref name="variant"/>
+    /// (default: <see cref="Model"/>), valid until the next run or reshape.</summary>
+    public ReadOnlySpan<float> GetOutput(int index, CpuModel? variant = null) => Bind(variant).GetOutput(index);
+
+    /// <summary>Logical shape of graph output <paramref name="index"/> for the current input shape.</summary>
+    public int[] GetOutputShape(int index, CpuModel? variant = null) => (int[])Bind(variant).GetOutputShape(index).Clone();
+
+    /// <summary>Name of graph output <paramref name="index"/>.</summary>
+    public string GetOutputName(int index, CpuModel? variant = null) => Bind(variant).GetOutputName(index);
 
     private InferenceSession Bind(CpuModel? variant)
     {
@@ -231,6 +259,13 @@ internal sealed unsafe class CpuSession : IDisposable
         _arena = next;
         _arenaBytes = bytes;
         GC.AddMemoryPressure(bytes);
+        Unbind();
+    }
+
+    // dropped sessions own their loop bodies' arenas: free those now rather than at finalization
+    private void Unbind()
+    {
+        foreach (var (_, s) in _bound) s.Dispose();
         _bound = [];
     }
 
@@ -243,7 +278,7 @@ internal sealed unsafe class CpuSession : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _bound = [];
+        Unbind();
         if (_arena != 0)
         {
             NativeMemory.Free((void*)_arena);

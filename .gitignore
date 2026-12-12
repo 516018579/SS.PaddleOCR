@@ -37,3 +37,6 @@ nupkgs/
 
 # 本机 agent 记忆库与会话日志
 .dsh-meow/
+
+# DSH harness sidecar
+.dsh/

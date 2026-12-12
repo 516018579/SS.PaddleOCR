@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using Sdcb.SimdOnnx.Engine;
 
@@ -48,6 +49,7 @@ internal static unsafe partial class Nhwc
     /// kh x kw output patch, so each tap is a plain [pixels, ic] x [ic, oc] product written with a
     /// pixel stride of kw*oc — the conv micro-kernel of the active tier with a strided output.
     /// </summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void ConvTranspose(ReadOnlySpan<float> src, int ih, int iw, int ic,
         Span<float> dst, int oc, int kh, int kw, ConvTPlan kp, ActivationKind act)
     {
@@ -57,12 +59,12 @@ internal static unsafe partial class Nhwc
             return;
         }
         int taps = kh * kw, nb = kp.Taps[0].Blocks, ow = iw * kw, stride = kw * oc;
-        bool avx = UseAvx, pk = !avx && UsePacked;
-        int tr = pk ? PkTile : Tile;
+        bool avx = UseAvx, pk = !avx && UsePacked, sse = !avx && UseSse;
+        int tr = pk ? PkTile : sse ? SseTile : Tile;
         fixed (float* sp0 = src, dp0 = dst)
         {
             float* sp = sp0, dp = dp0;
-            For(ih * taps * nb, (long)ih * iw * ic * oc * taps / 64, t =>
+            For(ih * taps * nb, (long)ih * iw * ic * oc * taps / 64, [MethodImpl(MethodImplCompat.AggressiveOptimization)] (t) =>
             {
                 int y = t / (taps * nb), r = t % (taps * nb), tap = r / nb, blk = r % nb;
                 int dy = tap / kw, dx = tap % kw;
@@ -85,6 +87,12 @@ internal static unsafe partial class Nhwc
                             TilePkK(ptrs, PkTile, 1, ic, (long)ic * Ob, wb, bb, part, Ob);
                             StorePk(part, rows, outp, null, stride, lanes, act);
                         }
+                        else if (sse)
+                        {
+                            if (rows <= 2) TileSseTail12(ptrs, SseTile, rows, 1, ic, (long)ic * Ob, wb, bb, part, Ob);
+                            else TileSseK(ptrs, SseTile, 1, ic, (long)ic * Ob, wb, bb, part, Ob);
+                            StoreSse(part, rows, outp, null, stride, lanes, act);
+                        }
                         else TileVec(ptrs, rows, 1, ic, wb, bb, outp, null, stride, lanes, act);
                     }
                 }
@@ -93,6 +101,7 @@ internal static unsafe partial class Nhwc
     }
 
     /// <summary>oc ≤ 4 transposed conv (the 1-channel prob head): one dot product over ic per output element.</summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     internal static void ConvTDot(ReadOnlySpan<float> src, int ih, int iw, int ic,
         Span<float> dst, int oc, int kh, int kw, ConvTPlan kp, ActivationKind act)
     {
@@ -101,7 +110,7 @@ internal static unsafe partial class Nhwc
         fixed (float* sp0 = src, dp0 = dst, wp0 = kp.Dot, bp0 = kp.Bias)
         {
             float* sp = sp0, dp = dp0, wp = wp0, bp = bp0;
-            For(ih, (long)ih * iw * ic * oc * taps, y =>
+            For(ih, (long)ih * iw * ic * oc * taps, [MethodImpl(MethodImplCompat.AggressiveOptimization)] (y) =>
             {
                 for (int x = 0; x < iw; x++)
                 {
@@ -131,6 +140,7 @@ internal static unsafe partial class Nhwc
     }
 
     /// <summary>dst[c] = mean over all hw pixels of src[hw, c]; per-chunk partial sums, reduced in chunk order.</summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void GlobalAvgPool(ReadOnlySpan<float> src, int hw, int c, Span<float> dst)
     {
         int chunks = (int)Math.Clamp((long)hw * c / 65536, 1, Par.Threads);
@@ -139,7 +149,7 @@ internal static unsafe partial class Nhwc
         fixed (float* sp0 = src, pp0 = part)
         {
             float* sp = sp0, pp = pp0;
-            For(chunks, (long)hw * c, k =>
+            For(chunks, (long)hw * c, [MethodImpl(MethodImplCompat.AggressiveOptimization)] (k) =>
             {
                 int p0 = (int)((long)k * hw / chunks), p1 = (int)((long)(k + 1) * hw / chunks);
                 float* acc = pp + (long)k * c;
@@ -164,9 +174,13 @@ internal static unsafe partial class Nhwc
     }
 
     /// <summary>Nearest resize, asymmetric coordinates, floor rounding: src = floor(dst / scale).</summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void ResizeNearest(ReadOnlySpan<float> src, int ih, int iw, int c,
-        Span<float> dst, int oh, int ow, float sy, float sx, ReadOnlySpan<float> add = default, bool addRelu = false)
+        Span<float> dst, int oh, int ow, float sy, float sx, ReadOnlySpan<float> add = default, bool addRelu = false, int ldo = 0)
     {
+        if (ldo <= 0) ldo = c;
+        else if (ldo != c && !add.IsEmpty)
+            throw new NotSupportedException("resize addend with a strided output.");
         if (!add.IsEmpty && add.Length != dst.Length)
             throw new NotSupportedException($"resize addend has {add.Length} elems, expected {dst.Length}.");
         int[] xs = new int[ow];
@@ -175,13 +189,13 @@ internal static unsafe partial class Nhwc
         fixed (float* sp0 = src, dp0 = dst, ap0 = add)
         {
             float* sp = sp0, dp = dp0, ap = ap0;
-            For(oh, (long)oh * ow * c, y =>
+            For(oh, (long)oh * ow * c, [MethodImpl(MethodImplCompat.AggressiveOptimization)] (y) =>
             {
                 int ys = Math.Min((int)MathF.Floor(y / sy), ih - 1);
-                float* srow = sp + (long)ys * iw * c, orow = dp + (long)y * ow * c;
+                float* srow = sp + (long)ys * iw * c, orow = dp + (long)y * ow * ldo;
                 if (!hasAdd)
                 {
-                    for (int x = 0; x < ow; x++) Copy(srow + (long)xs[x] * c, orow + (long)x * c, c);
+                    for (int x = 0; x < ow; x++) Copy(srow + (long)xs[x] * c, orow + (long)x * ldo, c);
                     return;
                 }
                 // FPN top-down merge: out = up(x) + [relu](lateral)
@@ -207,13 +221,14 @@ internal static unsafe partial class Nhwc
     /// DepthToSpace of one image, <paramref name="nhwc"/> storage or NCHW planes: output (c, y, x) reads input
     /// channel c·b² + (y % b)·b + x % b (CRD) or ((y % b)·b + x % b)·oc + c (DCR) at (y / b, x / b).
     /// </summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void DepthToSpace(ReadOnlySpan<float> src, int ih, int iw, int ic, Span<float> dst, int b, bool crd, bool nhwc)
     {
         int oc = ic / (b * b), oh = ih * b, ow = iw * b;
         fixed (float* sp0 = src, dp0 = dst)
         {
             float* sp = sp0, dp = dp0;
-            For(oh, (long)oh * ow * oc, y =>
+            For(oh, (long)oh * ow * oc, [MethodImpl(MethodImplCompat.AggressiveOptimization)] (y) =>
             {
                 int sy = y / b, dy = y % b;
                 if (nhwc)
@@ -246,13 +261,14 @@ internal static unsafe partial class Nhwc
     /// SpaceToDepth of one image (<see cref="DepthToSpace"/>'s inverse): output (oc = ic·b², y, x) channel c
     /// reads input (y·b + i, x·b + j) channel c / b² with sub = c % b² (CRD) or c % ic with sub = c / ic (DCR), sub = i·b + j.
     /// </summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void SpaceToDepth(ReadOnlySpan<float> src, int ih, int iw, int ic, Span<float> dst, int b, bool crd, bool nhwc)
     {
         int bb = b * b, oc = ic * bb, oh = ih / b, ow = iw / b;
         fixed (float* sp0 = src, dp0 = dst)
         {
             float* sp = sp0, dp = dp0;
-            For(oh, (long)oh * ow * oc, y =>
+            For(oh, (long)oh * ow * oc, [MethodImpl(MethodImplCompat.AggressiveOptimization)] (y) =>
             {
                 if (nhwc)
                 {
@@ -284,6 +300,7 @@ internal static unsafe partial class Nhwc
     /// Squeeze-excitation gate of one image (<see cref="ExecOp.ChannelGate"/>): channel means of the NHWC
     /// image (<paramref name="nhwc"/>) or of its NCHW planes, then the two small fully connected layers.
     /// </summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void ChannelGate(ReadOnlySpan<float> src, int hw, int c, bool nhwc, ReadOnlySpan<float> w1,
         ReadOnlySpan<float> b1, ReadOnlySpan<float> w2, ReadOnlySpan<float> b2, int r, ChannelGateP p, Span<float> dst)
     {
@@ -314,6 +331,7 @@ internal static unsafe partial class Nhwc
     }
 
     /// <summary>dst[r, :] = full[r, :] op vec[:] (or vec op full when <paramref name="rev"/>) — NHWC per-channel broadcast.</summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void ChannelBroadcast(ReadOnlySpan<float> full, ReadOnlySpan<float> vec, Span<float> dst,
         int c, EwOp op, bool rev, ActivationKind act)
     {
@@ -323,7 +341,7 @@ internal static unsafe partial class Nhwc
         {
             float* fp = fp0, vp = vp0, dp = dp0;
             int chunk = Math.Max(1, 16384 / c), tasks = (rows + chunk - 1) / chunk;
-            For(tasks, (long)rows * c, t =>
+            For(tasks, (long)rows * c, [MethodImpl(MethodImplCompat.AggressiveOptimization)] (t) =>
             {
                 for (int r = t * chunk, re = Math.Min(rows, r + chunk); r < re; r++)
                 {
@@ -334,7 +352,7 @@ internal static unsafe partial class Nhwc
                         {
                             V4 a = Vector128.Load(f + ch), b = Vector128.Load(vp + ch);
                             if (rev) (a, b) = (b, a);
-                            V4 s = op switch { EwOp.Add => a + b, EwOp.Sub => a - b, EwOp.Mul => a * b, _ => a / b };
+                            V4 s = op switch { EwOp.Add => a + b, EwOp.Sub => a - b, EwOp.Mul => a * b, EwOp.Min => Vector128.Min(a, b), EwOp.Max => Vector128.Max(a, b), _ => a / b };
                             if (relu) s = Vector128.Max(s, V4.Zero);
                             s.Store(d + ch);
                         }
@@ -342,7 +360,7 @@ internal static unsafe partial class Nhwc
                     {
                         float a = f[ch], b = vp[ch];
                         if (rev) (a, b) = (b, a);
-                        float s = op switch { EwOp.Add => a + b, EwOp.Sub => a - b, EwOp.Mul => a * b, _ => a / b };
+                        float s = op switch { EwOp.Add => a + b, EwOp.Sub => a - b, EwOp.Mul => a * b, EwOp.Min => MathF.Min(a, b), EwOp.Max => MathF.Max(a, b), _ => a / b };
                         d[ch] = relu ? MathF.Max(s, 0f) : s;
                     }
                 }
@@ -351,18 +369,27 @@ internal static unsafe partial class Nhwc
     }
 
     /// <summary>Concat of arena tensors along a small inner block (NHWC channel concat), parallel over outer rows.</summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void ConcatInner(float*[] ins, int[] counts, int outer, float* dst)
     {
-        int total = counts.Sum();
-        int chunk = Math.Max(1, 16384 / total), tasks = (outer + chunk - 1) / chunk;
-        For(tasks, (long)outer * total, t =>
+        fixed (float** p = ins) ConcatInner(p, counts, ins.Length, counts.Sum(), outer, dst);
+    }
+
+    /// <summary><see cref="ConcatInner(float*[], int[], int, float*)"/> over <paramref name="n"/> input
+    /// pointers (a null input is already in place and skipped); output rows <paramref name="pitch"/> floats
+    /// apart (Σ counts, or more for a channel slice of a wider tensor).</summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
+    public static void ConcatInner(float** ins, int[] counts, int n, int pitch, int outer, float* dst)
+    {
+        int chunk = Math.Max(1, 16384 / Math.Max(pitch, 1)), tasks = (outer + chunk - 1) / chunk;
+        For(tasks, (long)outer * pitch, [MethodImpl(MethodImplCompat.AggressiveOptimization)] (t) =>
         {
             for (int o = t * chunk, oe = Math.Min(outer, o + chunk); o < oe; o++)
             {
-                float* d = dst + (long)o * total;
-                for (int i = 0; i < ins.Length; i++)
+                float* d = dst + (long)o * pitch;
+                for (int i = 0; i < n; i++)
                 {
-                    Copy(ins[i] + (long)o * counts[i], d, counts[i]);
+                    if (ins[i] != null) Copy(ins[i] + (long)o * counts[i], d, counts[i]);
                     d += counts[i];
                 }
             }
@@ -370,6 +397,7 @@ internal static unsafe partial class Nhwc
     }
 
     /// <summary>dst = clamp(alpha·x + beta, 0, 1) (layout-agnostic).</summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void HardSigmoid(ReadOnlySpan<float> src, Span<float> dst, float alpha, float beta)
     {
         int i = 0;

@@ -1,4 +1,4 @@
-"""Fixtures for test/Sdcb.SimdPaddleOCR.UnitTests/DocumentOrientationTests.cs.
+"""Fixtures for test/SS.PaddleOCR.UnitTests/DocumentOrientationTests.cs.
 
 Run from anywhere (needs onnx, numpy, opencv-python); no arguments.
 - Assets/Orientation/preprocess.json: OpenCV golden values of the doc_ori preprocessing
@@ -18,7 +18,7 @@ import numpy as np
 import onnx
 from onnx import helper, numpy_helper
 
-root = Path(__file__).resolve().parent.parent / "test/Sdcb.SimdPaddleOCR.UnitTests"
+root = Path(__file__).resolve().parent.parent / "test/SS.PaddleOCR.UnitTests"
 assets = root / "Assets/Orientation"
 fixtures = root / "Fixtures"
 assets.mkdir(parents=True, exist_ok=True)

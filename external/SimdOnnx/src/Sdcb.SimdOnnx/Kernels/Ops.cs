@@ -16,6 +16,7 @@ internal static unsafe partial class Ops
     // ======================== Conv ========================
     // src [1,IC,H,W]; w [OC,IC/g,kh,kw]; dst [1,OC,OH,OW]. N==1 assumed.
     // `add` is an optional same-shape residual addend, applied before the activation.
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void Conv(ReadOnlySpan<float> src, int[] inShape,
         ReadOnlySpan<float> w, int[] wShape, ReadOnlySpan<float> bias,
         Span<float> dst, int[] outShape, ConvP p, ReadOnlySpan<float> add = default)
@@ -23,6 +24,16 @@ internal static unsafe partial class Ops
         if (!add.IsEmpty && add.Length != dst.Length)
             throw new NotSupportedException(
                 $"conv residual addend has {add.Length} elems, expected {dst.Length}.");
+        if (inShape[0] > 1)
+        {
+            // the kernels below address one image
+            int[] i1 = [1, inShape[1], inShape[2], inShape[3]], o1 = [1, outShape[1], outShape[2], outShape[3]];
+            int inImg = inShape[1] * inShape[2] * inShape[3], outImg = outShape[1] * outShape[2] * outShape[3];
+            for (int b = 0; b < inShape[0]; b++)
+                Conv(src.Slice(b * inImg, inImg), i1, w, wShape, bias, dst.Slice(b * outImg, outImg), o1, p,
+                    add.IsEmpty ? add : add.Slice(b * outImg, outImg));
+            return;
+        }
         if (!add.IsEmpty)
         {
             // activation must run after the residual add: conv without act, then fused add+act
@@ -44,9 +55,15 @@ internal static unsafe partial class Ops
         int group = p.Group;
 
         bool symmetricPad = pt == pb && pl == pr;
+        if (p.Dilations.Any(d => d != 1))
+        {
+            ConvScalar(src, ic, ih, iw, w, bias, dst, oc, oh, ow, kh, kw, sh, sw,
+                pt, pl, group, p.PadMode, p.PadValue, p.Act, p.Dilations[0], p.Dilations[1]);
+            return;
+        }
         if (Avx2.IsSupported && Fma.IsSupported)
         {
-            if (group > 1 && group == ic)
+            if (group > 1 && group == ic && sh == 1 && sw == 1)
             {
                 Avx2Kernels.Depthwise(src, ic, ih, iw, w, bias, dst, oh, ow,
                     kh, kw, pt, pl, p.PadMode, p.PadValue, p.Act);
@@ -84,7 +101,8 @@ internal static unsafe partial class Ops
         // Vector<float> tier
         if (group > 1)
         {
-            if (group != ic)   // grouped (non-depthwise) conv: scalar reference handles groups correctly
+            // grouped (non-depthwise) or strided depthwise conv: the scalar reference handles both
+            if (group != ic || sh != 1 || sw != 1)
             {
                 ConvScalar(src, ic, ih, iw, w, bias, dst, oc, oh, ow, kh, kw, sh, sw,
                     pt, pl, group, p.PadMode, p.PadValue, p.Act);
@@ -104,6 +122,7 @@ internal static unsafe partial class Ops
     }
 
     /// <summary>dst = act(dst + add) — residual epilogue for fused Conv+Add.</summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static void AddInPlace(Span<float> dst, ReadOnlySpan<float> add, ActivationKind act)
     {
         int n = dst.Length, i = 0, VL = Vector<float>.Count;
@@ -124,11 +143,12 @@ internal static unsafe partial class Ops
     }
 
     // ---- scalar reference conv (N==1, dense or grouped) ----
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static void ConvScalar(ReadOnlySpan<float> src, int ic, int ih, int iw,
         ReadOnlySpan<float> w, ReadOnlySpan<float> bias,
         Span<float> dst, int oc, int oh, int ow, int kh, int kw,
         int sh, int sw, int pt, int pl, int group,
-        PadMode padMode, float padValue, ActivationKind act)
+        PadMode padMode, float padValue, ActivationKind act, int dh = 1, int dw = 1)
     {
         int icg = ic / group, ocg = oc / group;
         for (int g = 0; g < group; g++)
@@ -140,7 +160,7 @@ internal static unsafe partial class Ops
             for (int c = g * icg; c < (g + 1) * icg; c++)
             for (int ky = 0; ky < kh; ky++)
             {
-                int sy = y * sh + ky - pt;
+                int sy = y * sh + ky * dh - pt;
                 if ((uint)sy >= (uint)ih)
                 {
                     if (padMode == PadMode.Reflect) sy = Reflect(sy, ih);
@@ -148,7 +168,7 @@ internal static unsafe partial class Ops
                 }
                 for (int kx = 0; kx < kw; kx++)
                 {
-                    int sx = x * sw + kx - pl;
+                    int sx = x * sw + kx * dw - pl;
                     if ((uint)sx >= (uint)iw)
                     {
                         if (padMode == PadMode.Reflect) sx = Reflect(sx, iw);
@@ -170,13 +190,19 @@ internal static unsafe partial class Ops
         return i;
     }
 
+    /// <summary>Any fused activation on one value (scalar tails of the SIMD kernels).</summary>
+    internal static float ActScalar(float v, ActivationKind act) => ApplyAct(v, act);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float ApplyAct(float v, ActivationKind act) =>
         act == ActivationKind.Relu ? MathF.Max(v, 0f) :
         act == ActivationKind.Sigmoid ? 1f / (1f + MathF.Exp(-v)) :
-        act == ActivationKind.Gelu ? 0.5f * v * (1f + SimdMath.ErfScalar(v * 0.70710678f)) : v;
+        act == ActivationKind.Gelu ? 0.5f * v * (1f + SimdMath.ErfScalar(v * 0.70710678f)) :
+        act == ActivationKind.Swish ? v / (1f + MathF.Exp(-v)) :
+        act == ActivationKind.HardSwish ? v * Math.Clamp(v * (1f / 6f) + 0.5f, 0f, 1f) : v;
 
     // ---- vector-over-output-W conv: one output row vector per (oc,y) ----
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static void ConvVecW(ReadOnlySpan<float> src, int ic, int ih, int iw,
         ReadOnlySpan<float> w, ReadOnlySpan<float> bias,
         Span<float> dst, int oc, int oh, int ow, int kh, int kw,
@@ -259,6 +285,7 @@ internal static unsafe partial class Ops
         for (; i < dst.Length; i++) dst[i] += src[i] * w;
     }
 
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static void ApplyActVec(Span<float> row, ActivationKind act)
     {
         if (act == ActivationKind.None) return;
@@ -269,6 +296,7 @@ internal static unsafe partial class Ops
     }
 
     // ---- 1x1 conv = GEMM over pixels: dst[oc, HW] = W[oc, ic] * src[ic, HW] ----
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static void Conv1x1Vec(ReadOnlySpan<float> src, int ic, int ih, int iw,
         ReadOnlySpan<float> w, ReadOnlySpan<float> bias,
         Span<float> dst, int oc, int oh, int ow, ActivationKind act)
@@ -292,6 +320,7 @@ internal static unsafe partial class Ops
     }
 
     // ---- depthwise conv (group == C): dst[c,y,x] ----
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static void ConvDepthwiseVec(ReadOnlySpan<float> src, int ic, int ih, int iw,
         ReadOnlySpan<float> w, ReadOnlySpan<float> bias,
         Span<float> dst, int oh, int ow, int kh, int kw,
@@ -345,6 +374,7 @@ internal static unsafe partial class Ops
     }
 
     // ======================== MaxPool ========================
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void MaxPool(ReadOnlySpan<float> src, int[] inShape, Span<float> dst, int[] outShape,
         PoolP p)
     {
@@ -385,10 +415,23 @@ internal static unsafe partial class Ops
     }
 
     // ======================== elementwise ========================
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static unsafe void Elementwise(ReadOnlySpan<float> a, int[] aShape,
         ReadOnlySpan<float> b, int[] bShape, Span<float> dst, int[] outShape, EwOp op,
         ActivationKind act = ActivationKind.None)
     {
+        if (op > EwOp.Div)
+        {
+            // min / max / pow / mod, comparisons and logic: the generic strided kernel
+            if (act is ActivationKind.None or ActivationKind.Relu or ActivationKind.Sigmoid)
+            {
+                int rk = outShape.Length;
+                fixed (float* qa = a, qb = b, qd = dst)
+                    Strided.BinaryAny(qa, Strided.BroadcastStrides(aShape, rk), qb, Strided.BroadcastStrides(bShape, rk), outShape, qd, op, act);
+            }
+            else GenericOps.Binary(a, aShape, b, bShape, dst, outShape, op, act);
+            return;
+        }
         int n = 1;
         foreach (int d in outShape) n *= d;
         int oi = (int)op;
@@ -469,19 +512,21 @@ internal static unsafe partial class Ops
     private static bool IsTrailingVec(int[] s, int last) =>
         s.Length > 0 && s[^1] == last && s.Aggregate(1, (x, y) => x * y) == last;
 
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static void VecBin(ReadOnlySpan<float> a, ReadOnlySpan<float> b, Span<float> d, int n, int op)
     {
         int i = 0, VL = Vector<float>.Count;
         for (; i + VL <= n; i += VL)
         {
             var va = Simd.VectorLoad(a, i); var vb = Simd.VectorLoad(b, i);
-            var r = op switch { 0 => va + vb, 1 => va - vb, 2 => va * vb, _ => va / vb };
+            var r = op switch { 0 => va + vb, 1 => va - vb, 2 => va * vb, 4 => Vector.Min(va, vb), 5 => Vector.Max(va, vb), _ => va / vb };
             Simd.VectorStore(d, i, r);
         }
         for (; i < n; i++)
-            d[i] = op switch { 0 => a[i] + b[i], 1 => a[i] - b[i], 2 => a[i] * b[i], _ => a[i] / b[i] };
+            d[i] = op switch { 0 => a[i] + b[i], 1 => a[i] - b[i], 2 => a[i] * b[i], 4 => MathF.Min(a[i], b[i]), 5 => MathF.Max(a[i], b[i]), _ => a[i] / b[i] };
     }
 
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static void VecScalar(ReadOnlySpan<float> a, Span<float> d, int n, float s, int op)
     {
         int i = 0, VL = Vector<float>.Count;
@@ -489,17 +534,18 @@ internal static unsafe partial class Ops
         for (; i + VL <= n; i += VL)
         {
             var va = Simd.VectorLoad(a, i);
-            var r = op switch { 0 => va + vs, 1 => va - vs, 2 => va * vs, _ => va / vs };
+            var r = op switch { 0 => va + vs, 1 => va - vs, 2 => va * vs, 4 => Vector.Min(va, vs), 5 => Vector.Max(va, vs), _ => va / vs };
             Simd.VectorStore(d, i, r);
         }
         for (; i < n; i++)
-            d[i] = op switch { 0 => a[i] + s, 1 => a[i] - s, 2 => a[i] * s, _ => a[i] / s };
+            d[i] = op switch { 0 => a[i] + s, 1 => a[i] - s, 2 => a[i] * s, 4 => MathF.Min(a[i], s), 5 => MathF.Max(a[i], s), _ => a[i] / s };
     }
 
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static void VecScalarR(ReadOnlySpan<float> b, Span<float> d, int n, float s, int op)
     {
         for (int i = 0; i < n; i++)
-            d[i] = op == 1 ? s - b[i] : s / b[i];
+            d[i] = op switch { 1 => s - b[i], 4 => MathF.Min(s, b[i]), 5 => MathF.Max(s, b[i]), _ => s / b[i] };
     }
 
 
@@ -541,6 +587,7 @@ internal static unsafe partial class Ops
 
     // ======================== LayerNorm ========================
     // x [.., rows, C] normalized over last dim; w[C], b[C]
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void LayerNorm(ReadOnlySpan<float> x, int[] shape,
         ReadOnlySpan<float> w, ReadOnlySpan<float> b, Span<float> dst, float eps)
     {
@@ -561,6 +608,11 @@ internal static unsafe partial class Ops
             PackedKernels.LayerNorm(x, rows, c, w, b, dst, eps);
             return;
         }
+        if (Nhwc.UseSse)
+        {
+            SseKernels.LayerNorm(x, rows, c, w, b, dst, eps);
+            return;
+        }
         for (int r = 0; r < rows; r++)
         {
             ReadOnlySpan<float> xr = x.Slice(r * c, c);
@@ -575,6 +627,7 @@ internal static unsafe partial class Ops
 
     // ======================== Gemm ========================
     // A [M,K] (last-2-dims of A), B [K,N] or [N,K] if transB, bias [N]; dst [M,N]
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void Gemm(ReadOnlySpan<float> a, int[] aShape, ReadOnlySpan<float> b,
         int[] bShape, ReadOnlySpan<float> bias, Span<float> dst, int[] outShape, GemmP p)
     {
@@ -584,19 +637,24 @@ internal static unsafe partial class Ops
         int n = outShape[^1];
         if (!p.TransB && Avx2.IsSupported && Fma.IsSupported)
             Avx2Kernels.GemmKN(a, m, k, b, n, bias, dst);
+        else if (!p.TransB && Nhwc.UseSse)
+            SseKernels.GemmKN(a, m, k, b, n, bias, dst);
         else if (p.TransB)
             GemmBT(a, m, k, b, n, bias, dst);
         else
             GemmKN(a, m, k, b, n, bias, dst);
         switch (p.Act)
         {
+            case ActivationKind.None: break;
             case ActivationKind.Relu: Relu(dst, dst); break;
             case ActivationKind.Gelu: SimdMath.Gelu(dst, dst); break;
             case ActivationKind.Sigmoid: SimdMath.Sigmoid(dst, dst); break;
+            default: ApplyActVec(dst, p.Act); break;
         }
     }
 
     // B row-major [K,N]: dst[m,n] = Σ_k a[m,k]*b[k,n] — vector over N
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static void GemmKN(ReadOnlySpan<float> a, int M, int K,
         ReadOnlySpan<float> b, int N, ReadOnlySpan<float> bias, Span<float> dst)
     {
@@ -659,6 +717,7 @@ internal static unsafe partial class Ops
     }
 
     // B row-major [N,K] (transB): dst[m,n] = Σ_k a[m,k]*b[n,k] — dot products
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static void GemmBT(ReadOnlySpan<float> a, int M, int K,
         ReadOnlySpan<float> b, int N, ReadOnlySpan<float> bias, Span<float> dst)
     {
@@ -682,9 +741,10 @@ internal static unsafe partial class Ops
 
     // ======================== Resize ========================
     // bilinear, half_pixel, per-axis scale (NCHW; only spatial dims scale != 1)
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void ResizeBilinear(ReadOnlySpan<float> src, int[] inShape,
         Span<float> dst, int[] outShape, float[] scales,
-        ActivationKind act = ActivationKind.None)
+        ActivationKind act = ActivationKind.None, bool alignCorners = false)
     {
         int c = inShape[1], ih = inShape[2], iw = inShape[3];
         int oh = outShape[2], ow = outShape[3];
@@ -692,24 +752,10 @@ internal static unsafe partial class Ops
         // precompute row/col src indices + lerp weights
         int[] y0 = new int[oh], y1 = new int[oh];
         float[] wy = new float[oh];
-        for (int y = 0; y < oh; y++)
-        {
-            float fy = (y + 0.5f) / sy - 0.5f;
-            float fl = MathF.Floor(fy);
-            y0[y] = Math.Clamp((int)fl, 0, ih - 1);
-            y1[y] = Math.Clamp((int)fl + 1, 0, ih - 1);
-            wy[y] = fy - fl;
-        }
+        Nhwc.ResizeAxis(oh, ih, sy, y0, y1, wy, alignCorners);
         int[] x0 = new int[ow], x1 = new int[ow];
         float[] wx = new float[ow];
-        for (int x = 0; x < ow; x++)
-        {
-            float fx = (x + 0.5f) / sx - 0.5f;
-            float fl = MathF.Floor(fx);
-            x0[x] = Math.Clamp((int)fl, 0, iw - 1);
-            x1[x] = Math.Clamp((int)fl + 1, 0, iw - 1);
-            wx[x] = fx - fl;
-        }
+        Nhwc.ResizeAxis(ow, iw, sx, x0, x1, wx, alignCorners);
         if (Avx2.IsSupported && Fma.IsSupported && oh * ow >= 8192)
         {
             Avx2Kernels.Bilinear(src, c, ih, iw, dst, oh, ow, y0, y1, wy, x0, x1, wx, act);
@@ -737,6 +783,7 @@ internal static unsafe partial class Ops
     }
 
     // ======================== Pad ========================
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void Pad(ReadOnlySpan<float> src, int[] inShape, Span<float> dst,
         int[] outShape, PadP p)
     {
@@ -752,6 +799,7 @@ internal static unsafe partial class Ops
             int sy = y - pt;
             if ((uint)sy < (uint)ih) mapY[y] = sy;
             else if (p.Mode == PadMode.Reflect) mapY[y] = Reflect(sy, ih);
+            else if (p.Mode == PadMode.Edge) mapY[y] = Math.Clamp(sy, 0, ih - 1);
             else mapY[y] = -1;
         }
         for (int x = 0; x < ow; x++)
@@ -759,6 +807,7 @@ internal static unsafe partial class Ops
             int sx = x - pl;
             if ((uint)sx < (uint)iw) mapX[x] = sx;
             else if (p.Mode == PadMode.Reflect) mapX[x] = Reflect(sx, iw);
+            else if (p.Mode == PadMode.Edge) mapX[x] = Math.Clamp(sx, 0, iw - 1);
             else mapX[x] = -1;
         }
         if (Avx2.IsSupported && Fma.IsSupported && oh * ow >= 4096)
@@ -795,6 +844,7 @@ internal static unsafe partial class Ops
     }
 
     // ======================== Transpose ========================
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void Transpose(ReadOnlySpan<float> src, int[] inShape, Span<float> dst,
         int[] outShape, int[] perm)
     {
@@ -853,6 +903,7 @@ internal static unsafe partial class Ops
     }
 
     // tiled [a,b] -> [b,a]
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static void Transpose2D(ReadOnlySpan<float> src, Span<float> dst, int a, int b)
     {
         const int T = 16;
@@ -867,6 +918,7 @@ internal static unsafe partial class Ops
     }
 
     // ======================== Slice ========================
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void Slice(ReadOnlySpan<float> src, int[] inShape, Span<float> dst,
         int[] outShape, SliceP p)
     {
@@ -883,6 +935,7 @@ internal static unsafe partial class Ops
     }
 
     // ======================== Concat ========================
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void Concat(FBuf[] ins, int[][] inShapes, Span<float> dst,
         int[] outShape, int axis)
     {

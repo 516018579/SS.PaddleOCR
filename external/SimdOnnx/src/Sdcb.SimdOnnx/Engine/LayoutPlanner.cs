@@ -34,7 +34,9 @@ internal sealed class LayoutPlanner
     private readonly Dictionary<int, int[]> _perm = [];          // dissolved transpose → logical perm
     private readonly Dictionary<(int v, string l), int> _relayout = [];
     private bool _drop;                                          // the node being planned dissolved
+    private bool _physicalOut;                                   // graph outputs stay in plan layout
     private int _dissolved;
+    private bool _cpu;                                           // CPU plan: kernels that read strides take more layouts
 
     [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private LayoutPlanner(List<ExecNode> nodes, List<CValue> values, List<int> bufSize)
@@ -44,13 +46,13 @@ internal sealed class LayoutPlanner
 
     [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public static void Run(List<ExecNode> nodes, List<CValue> values, List<int> bufSize,
-        int[] inputValues, ref int outputValue, bool physicalIn, bool physicalOut)
+        int[] inputValues, ref int outputValue, bool physicalIn, bool physicalOut, bool cpu = false)
     {
         // streamed: relayouts land before the node being planned, dissolved transposes are dropped
         // (one pass, no Insert / RemoveAt shifting the list)
         ExecNode[] input = nodes.ToArray();
         nodes.Clear();
-        var lp = new LayoutPlanner(nodes, values, bufSize);
+        var lp = new LayoutPlanner(nodes, values, bufSize) { _physicalOut = physicalOut, _cpu = cpu };
         foreach (int inputValue in inputValues)
         {
             CValue inV = values[inputValue];
@@ -137,8 +139,23 @@ internal sealed class LayoutPlanner
     }
 
     [MethodImpl(MethodImplCompat.AggressiveOptimization)]
-    public int Need(int v, int[] target) =>
-        Layout.Equivalent(_values[v].Shape, L(v), target) ? v : Relayout(v, target);
+    public int Need(int v, int[] target)
+    {
+        int[] l = L(v);
+        if (l.AsSpan().SequenceEqual(target)) return v;
+        if (!Layout.Equivalent(_values[v].Shape, l, target)) return Relayout(v, target);
+        if (!_values[v].IsActivation) return v;
+        // same storage order (they differ only in where size-1 dims sit): a zero-copy view labelled with
+        // the target layout, so kernels that address operands by the consumer's layout (Concat axis,
+        // elementwise strides) see matching physical shapes
+        var key = (v, "view" + Layout.Str(target));
+        if (_relayout.TryGetValue(key, out int done)) return done;
+        CValue src = _values[v];
+        int id = _values.Count;
+        _values.Add(new CValue { Name = src.Name + "@view", Shape = src.Shape, DType = src.DType, Exact = src.Exact, Buf = src.Buf, AliasOf = v, Layout = target });
+        _relayout[key] = id;
+        return id;
+    }
 
     public void Need(ExecNode n, int k, int[] target) => n.In[k] = Need(n.In[k], target);
 
@@ -187,8 +204,8 @@ internal sealed class LayoutPlanner
                 }
                 if (n.P is ConvP cp)
                 {
-                    if (cp.Dilations.Any(d => d != 1))
-                        throw new NotSupportedException($"layout: dilated Conv '{n.Name}'.");
+                    if (cp.Dilations.Any(d => d != 1) && cp.Group != 1)
+                        throw new NotSupportedException($"layout: dilated grouped Conv '{n.Name}'.");
                     if (cp.AddValue >= 0) cp.AddValue = Need(cp.AddValue, Layout.Nhwc);
                 }
                 Need(n, 0, Layout.Nhwc);
@@ -197,6 +214,23 @@ internal sealed class LayoutPlanner
                 SetOut(n, Layout.Nhwc);
                 break;
             }
+            case ExecOp.GridSample:
+                // channels-last input / output (the C values of one tap are contiguous), grid as given [N,Ho,Wo,2].
+                // CPU plans read the input and grid through their strides (Session.RunGridSample): the [H, W, N, C]
+                // value slices of deformable attention and the [Ho, N, Wo, 2] grids need no relayout.
+                L(n.In[0]); L(n.In[1]);
+                if (!_cpu || !InferenceSession.GridInputStrides(_values[n.In[0]], out _, out _)) Need(n, 0, Layout.Nhwc);
+                if (!_cpu || !InferenceSession.GridStrides(_values[n.In[1]], out _, out _)) Need(n, 1, Layout.Identity(4));
+                SetOut(n, Layout.Nhwc);
+                break;
+            case ExecOp.SpaceToBatch or ExecOp.BatchToSpace:
+                Need(n, 0, Layout.Nhwc);
+                SetOut(n, Layout.Nhwc);
+                break;
+            case ExecOp.PRelu:
+                // the kernel finds axis 1 in whatever layout the input has
+                SetOut(n, L(n.In[0]));
+                break;
             case ExecOp.ChannelGate:
                 Need(n, 0, Layout.Nhwc);
                 SetOut(n, Layout.Nhwc);
@@ -209,6 +243,17 @@ internal sealed class LayoutPlanner
             case ExecOp.Ext:
                 n.Ext!.PlanLayout(this, n);
                 break;
+            case ExecOp.Loop:
+                // the body plan reads and writes logical (row-major) tensors
+                for (int k = 0; k < n.In.Length; k++) Need(n, k, Layout.Identity(_values[n.In[k]].Shape.Length));
+                foreach (int o in n.Out) _values[o].Layout = Layout.Identity(_values[o].Shape.Length);
+                break;
+            case ExecOp.Sink:
+                // extra graph outputs: logical layout unless the I/O is physical
+                for (int k = 0; k < n.In.Length; k++)
+                    if (_physicalOut) L(n.In[k]);
+                    else Need(n, k, Layout.Identity(_values[n.In[k]].Shape.Length));
+                break;
             case ExecOp.LayerNorm or ExecOp.Gemm or ExecOp.Softmax or ExecOp.ReduceMean:
             {
                 int x = n.In[0];
@@ -218,6 +263,12 @@ internal sealed class LayoutPlanner
                     ? L(n.In[0]) : Layout.Identity(_values[n.Out[0]].Shape.Length));
                 break;
             }
+            case ExecOp.TopK or ExecOp.GatherElements or ExecOp.ScatterElements or ExecOp.Gather or ExecOp.GatherND
+                or ExecOp.ScatterND or ExecOp.ArgMax or ExecOp.OneHot:
+                // index ops address every operand in the logical (ONNX) layout
+                for (int k = 0; k < n.In.Length; k++) Need(n, k, Layout.Identity(_values[n.In[k]].Shape.Length));
+                SetOut(n, Layout.Identity(_values[n.Out[0]].Shape.Length));
+                break;
             case ExecOp.MatMul:
             {
                 Need(n, 0, Layout.Identity(_values[n.In[0]].Shape.Length));
@@ -225,7 +276,7 @@ internal sealed class LayoutPlanner
                 SetOut(n, Layout.Identity(_values[n.Out[0]].Shape.Length));
                 break;
             }
-            case ExecOp.Elementwise:
+            case ExecOp.Elementwise or ExecOp.Where:
             {
                 int[] os = _values[n.Out[0]].Shape;
                 int rank = os.Length;
@@ -248,9 +299,26 @@ internal sealed class LayoutPlanner
                 break;
             }
             case ExecOp.Relu or ExecOp.Sigmoid or ExecOp.Erf or ExecOp.Gelu or ExecOp.Copy or ExecOp.HardSigmoid or ExecOp.Sqrt
-                or ExecOp.HardSwish or ExecOp.Swish or ExecOp.LeakyRelu or ExecOp.Tanh or ExecOp.Clip:
+                or ExecOp.HardSwish or ExecOp.Swish or ExecOp.LeakyRelu or ExecOp.Tanh or ExecOp.Clip or ExecOp.Unary:
                 SetOut(n, L(n.In[0]));
                 break;
+            case ExecOp.Reduce:
+            {
+                // any storage order whose non-unit dims of the reduced run are adjacent (then the kernels see
+                // [outer, r, inner]); the keepdims output keeps the input's order
+                int x = n.In[0];
+                var rp = (ReduceP)n.P!;
+                int[] lx = L(x), ps = _values[x].PhysShape;
+                int lo = int.MaxValue, hi = -1;
+                for (int i = 0; i < lx.Length; i++)
+                    if (lx[i] >= rp.Axis && lx[i] < rp.Axis + rp.Count && ps[i] != 1) { lo = Math.Min(lo, i); hi = Math.Max(hi, i); }
+                bool ok = true;
+                for (int i = lo; i <= hi && hi >= 0; i++)
+                    if (ps[i] != 1 && (lx[i] < rp.Axis || lx[i] >= rp.Axis + rp.Count)) ok = false;
+                if (!ok) { Need(n, 0, Layout.Identity(lx.Length)); lx = L(n.In[0]); }
+                SetOut(n, lx);
+                break;
+            }
             case ExecOp.Slice:
             {
                 int[] lx = L(n.In[0]);
@@ -267,15 +335,8 @@ internal sealed class LayoutPlanner
                 int[] lo = L(n.In[0]);
                 foreach (int v in n.In)
                     if (_values[v].Shape.Length == 4 && Layout.Equivalent(_values[v].Shape, L(v), Layout.Nhwc)) { lo = Layout.Nhwc; break; }
-                // The Concat kernel copies contiguous chunks per output row, so an operand whose
-                // physical order is merely Equivalent (size-1 dims in another position) still reads
-                // the wrong element count: require the exact same physical layout and pay a relayout
-                // when they differ.
-                for (int k = 0; k < n.In.Length; k++)
-                {
-                    int v = n.In[k];
-                    if (!L(v).SequenceEqual(lo)) n.In[k] = Relayout(v, lo);
-                }
+                Need(n, 0, lo);
+                for (int k = 1; k < n.In.Length; k++) Need(n, k, lo);
                 var cp = (ConcatP)n.P!;
                 cp.Axis = Array.IndexOf(lo, cp.Axis);
                 SetOut(n, lo);

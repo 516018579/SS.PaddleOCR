@@ -167,6 +167,25 @@ namespace System.Runtime.Intrinsics.X86
     internal abstract unsafe class Sse
     {
         public static bool IsSupported => false;
+        public static Vector128<float> LoadVector128(float* p) => throw NotSupported.Ex();
+        public static void Store(float* p, Vector128<float> v) => throw NotSupported.Ex();
+        public static void Prefetch0(void* p) => throw NotSupported.Ex();
+        public static Vector128<float> Add(Vector128<float> a, Vector128<float> b) => throw NotSupported.Ex();
+        public static Vector128<float> Subtract(Vector128<float> a, Vector128<float> b) => throw NotSupported.Ex();
+        public static Vector128<float> Multiply(Vector128<float> a, Vector128<float> b) => throw NotSupported.Ex();
+        public static Vector128<float> Divide(Vector128<float> a, Vector128<float> b) => throw NotSupported.Ex();
+        public static Vector128<float> Max(Vector128<float> a, Vector128<float> b) => throw NotSupported.Ex();
+        public static Vector128<float> Min(Vector128<float> a, Vector128<float> b) => throw NotSupported.Ex();
+        public static Vector128<float> CompareGreaterThan(Vector128<float> a, Vector128<float> b) => throw NotSupported.Ex();
+        public static Vector128<float> And(Vector128<float> a, Vector128<float> b) => throw NotSupported.Ex();
+        public static Vector128<float> AndNot(Vector128<float> a, Vector128<float> b) => throw NotSupported.Ex();
+        public static Vector128<float> Or(Vector128<float> a, Vector128<float> b) => throw NotSupported.Ex();
+        public static Vector128<float> Xor(Vector128<float> a, Vector128<float> b) => throw NotSupported.Ex();
+    }
+
+    internal abstract unsafe class Sse41 : Sse
+    {
+        public static new bool IsSupported => false;
     }
 
     internal abstract unsafe class Avx : Sse
@@ -199,7 +218,6 @@ namespace System.Runtime.Intrinsics.X86
     internal abstract unsafe class Avx2 : Avx
     {
         public static new bool IsSupported => false;
-        public static Vector256<T> Add<T>(Vector256<T> a, Vector256<T> b) where T : struct => throw NotSupported.Ex();
         public static Vector256<T> BroadcastScalarToVector256<T>(T* p) where T : unmanaged => throw NotSupported.Ex();
         public static Vector256<int> ConvertToVector256Int32(byte* p) => throw NotSupported.Ex();
         public static Vector256<int> ConvertToVector256Int32(Vector128<byte> v) => throw NotSupported.Ex();

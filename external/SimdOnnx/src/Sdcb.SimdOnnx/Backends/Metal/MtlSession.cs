@@ -14,29 +14,53 @@ internal sealed unsafe class MtlInferenceSession : IDisposable
     private readonly MtlGraphModel _graph;
     private readonly ExecPlan _plan;
 
-    internal readonly MtlBuffer Arena;    // shared-memory activation arena
-    private readonly float[] _inHost, _outHost;
+    private readonly MtlBuffer? _ownArena; // shared-memory activation arena (when not pooled)
+    private readonly MtlArena? _pool;      // grow-only arena shared with the consumer's other sessions
+    private readonly ulong _arenaBytes;
+    /// <summary>The activation arena (a pooled one is resolved per use: it may have been regrown).</summary>
+    internal MtlBuffer Arena => _pool is null ? _ownArena! : _pool.Ensure(_arenaBytes);
+    private readonly float[]? _ownIn, _ownOut;
+    private float[] _inHost => _pool is null ? _ownIn! : _pool.HostIn(_inFloats);
+    private float[] _outHost => _pool is null ? _ownOut! : _pool.HostOut(_outFloats);
     private readonly ulong _inOff, _outOff;
     private readonly int _inFloats, _outFloats;
     private readonly long[] _inSub;       // each input's element offset into the staged region
+    private readonly long[] _outSub;      // each output's element offset into the output region
     internal int Es => _graph.Es;         // bytes per stored element (2 = fp16)
+    internal MtlDevice Dev => _dev;
+    internal ExecPlan ThePlan => _plan;
+    internal MtlGraphModel Graph => _graph;
+    private List<(int From, int To, MtlLoopExec? Loop)>? _segs;   // plans with loops: segments around the loops
 
-    internal MtlInferenceSession(MtlDevice dev, ExecPlan plan, MtlGraphModel graph)
+    internal MtlInferenceSession(MtlDevice dev, ExecPlan plan, MtlGraphModel graph, MtlArena? pool = null)
     {
         _dev = dev;
         _plan = plan;
         _graph = graph;
         _graph.Acquire();
 
-        Arena = dev.NewBuffer((nuint)((ulong)plan.ArenaFloats * (ulong)Es + 64));
+        _arenaBytes = graph.ArenaBytes + 64;
+        _pool = pool;
+        if (pool is null)
+        {
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            _ownArena = dev.NewBuffer((nuint)_arenaBytes);
+            if (EngineProfile.Enabled) EngineProfile.AddOp("MtlNewArena", System.Diagnostics.Stopwatch.GetTimestamp() - t0);
+        }
         // every graph input is staged as one region (inputs are planned back to back)
         (long inFirst, long inCount, _inSub) = plan.InputRegion();
         _inFloats = checked((int)inCount);
-        _outFloats = checked((int)plan.Values[plan.OutputValue].ElementCount);
+        // every graph output is read back as one region (several outputs are planned back to back)
+        (long outFirst, long outCount, _outSub) = plan.OutputRegion();
+        _outFloats = checked((int)outCount);
         _inOff = (ulong)inFirst * (ulong)Es;
-        _outOff = (ulong)plan.BufOffset[plan.Values[plan.OutputValue].Buf] * (ulong)Es;
-        _inHost = new float[_inFloats];
-        _outHost = new float[_outFloats];
+        _outOff = (ulong)outFirst * (ulong)Es;
+        if (pool is null)
+        {
+            _ownIn = new float[_inFloats];
+            _ownOut = new float[_outFloats];
+        }
+        if (plan.Nodes.Any(n => n.Op == ExecOp.Loop)) BuildSegments();
     }
 
     internal MtlBuffer ResolveBuf(MtlBind b) => Resolve(b).buf;
@@ -51,7 +75,7 @@ internal sealed unsafe class MtlInferenceSession : IDisposable
 
     /// <summary>Input tensor shape (e.g. [1,3,H,W]).</summary>
     public int[] InputShape => _plan.Values[_plan.InputValue].Shape;
-    public int[] OutputShape => _plan.Values[_plan.OutputValue].Shape;
+    public int[] OutputShape => GetOutputShape(0);
 
     /// <summary>The writable input window (staged into the arena on <see cref="Run"/>).</summary>
     public Span<float> Input => GetInput(0);
@@ -63,30 +87,49 @@ internal sealed unsafe class MtlInferenceSession : IDisposable
     /// <summary>Logical shape of graph input <paramref name="index"/>.</summary>
     public int[] GetInputShape(int index) => _plan.Values[_plan.Inputs[index]].Shape;
     /// <summary>The output tensor after <see cref="Run"/>.</summary>
-    public ReadOnlySpan<float> Output => _outHost;
+    public ReadOnlySpan<float> Output => GetOutput(0);
+    /// <summary>Number of graph outputs.</summary>
+    public int OutputCount => _outSub.Length;
+    /// <summary>Graph output <paramref name="index"/> (graph order) after <see cref="Run"/>.</summary>
+    public ReadOnlySpan<float> GetOutput(int index)
+    {
+        Span<float> s = _outHost.AsSpan(checked((int)_outSub[index]), checked((int)_plan.Values[_plan.Outputs[index]].ElementCount));
+        if (_plan.OutputDyn is null || _segs is null) return s;
+        long n = 1;
+        foreach (int d in GetOutputShape(index)) n *= d;
+        return s[..checked((int)n)];
+    }
+    /// <summary>Logical shape of graph output <paramref name="index"/> (a loop may decide its extent).</summary>
+    public int[] GetOutputShape(int index) =>
+        _plan.OutputDyn is not null && _segs?.FirstOrDefault(x => x.Loop is not null).Loop is { } le
+            ? le.State.OutputShape(_plan, index) : _plan.Values[_plan.Outputs[index]].Shape;
+    /// <summary>Name of graph output <paramref name="index"/>.</summary>
+    public string GetOutputName(int index) => _plan.OutputName(index);
 
     internal ulong InputOffset => _inOff;
     internal ulong OutputOffset => _outOff;
     internal ulong InputBytes => (ulong)_inFloats * (ulong)Es;
     internal ulong OutputBytes => (ulong)_outFloats * (ulong)Es;
 
-    /// <summary>Host float -> stored elements (fp16 narrowing).</summary>
-    internal static void ToStorage(ReadOnlySpan<float> src, void* dst)
+    /// <summary>Host float -> stored elements (fp16 narrowing; <paramref name="es"/> = 4 is a plain copy).</summary>
+    internal static void ToStorage(ReadOnlySpan<float> src, void* dst, int es)
     {
+        if (es == 4) { src.CopyTo(new Span<float>(dst, src.Length)); return; }
         var d = new Span<Half>(dst, src.Length);
         for (int i = 0; i < src.Length; i++) d[i] = (Half)src[i];
     }
 
-    /// <summary>Stored elements -> host float (fp16 widening).</summary>
-    internal static void FromStorage(void* src, Span<float> dst)
+    /// <summary>Stored elements -> host float (fp16 widening; <paramref name="es"/> = 4 is a plain copy).</summary>
+    internal static void FromStorage(void* src, Span<float> dst, int es)
     {
+        if (es == 4) { new ReadOnlySpan<float>(src, dst.Length).CopyTo(dst); return; }
         var sp = new ReadOnlySpan<Half>(src, dst.Length);
         for (int i = 0; i < dst.Length; i++) dst[i] = (float)sp[i];
     }
 
     /// <summary>Downloads dst.Length stored elements at byte offset <paramref name="off"/>.</summary>
     internal void DownloadElems(MtlBuffer buf, ulong off, Span<float> dst)
-        => FromStorage((byte*)buf.Contents + off, dst);
+        => FromStorage((byte*)buf.Contents + off, dst, Es);
 
     /// <summary>Record one dispatch on an open encoder.</summary>
     internal static void RecordOne(MtlEncoder enc, MtlGraphModel g,
@@ -221,7 +264,7 @@ internal sealed unsafe class MtlInferenceSession : IDisposable
 
     /// <summary>Debug: read the whole arena (ArenaFloats floats) into dst.</summary>
     internal void DebugArena(Span<float> dst)
-        => FromStorage(Arena.Contents.ToPointer(), dst.Slice(0, _plan.ArenaFloats));
+        => FromStorage(Arena.Contents.ToPointer(), dst.Slice(0, _plan.ArenaFloats), Es);
 
     /// <summary>Debug: graph consts buffer + the session's arena buffer.</summary>
     internal (MtlBuffer consts, MtlBuffer arena) DebugBuffers => (_graph.Consts, Arena);
@@ -231,28 +274,75 @@ internal sealed unsafe class MtlInferenceSession : IDisposable
     {
         CValue v = _plan.Values[valueId];
         FromStorage((byte*)Arena.Contents + (ulong)_plan.BufOffset[v.Buf] * (ulong)Es,
-            dst.AsSpan(0, checked((int)v.ElementCount)));
+            dst.AsSpan(0, checked((int)v.ElementCount)), Es);
     }
 
     /// <summary>Debug/test: copy host input into the arena's input region.</summary>
     internal void DebugUploadInput()
-        => ToStorage(_inHost, (byte*)Arena.Contents + _inOff);
+        => ToStorage(_inHost.AsSpan(0, _inFloats), (byte*)Arena.Contents + _inOff, Es);
+
+    private void BuildSegments()
+    {
+        _segs = [];
+        int[] loopNodes = _plan.Nodes.Select((n, i) => (n, i)).Where(x => x.n.Op == ExecOp.Loop).Select(x => x.i).ToArray();
+        int from = 0;
+        foreach (int li in loopNodes)
+        {
+            _segs.Add((from, _graph.NodeRanges[li].start, null));
+            _segs.Add((0, 0, new MtlLoopExec(this, _plan.Nodes[li])));
+            from = _graph.NodeRanges[li].start + _graph.NodeRanges[li].count;
+        }
+        _segs.Add((from, _graph.Dispatches.Length, null));
+    }
+
+    /// <summary>Plans with loops: dispatch segments around the loops, each committed before the next step.</summary>
+    private void RunSegments()
+    {
+        MtlBuffer arena = Arena;
+        ToStorage(_inHost.AsSpan(0, _inFloats), (byte*)arena.Contents + _inOff, Es);
+        using var pool = AutoReleasePool.Create();
+        foreach (var (from, to, loop) in _segs!)
+        {
+            if (loop is not null) { loop.Run(); continue; }
+            if (from >= to) continue;
+            var enc = _dev.BeginCommands();
+            for (int i = from; i < to; i++) RecordOne(enc, _graph, _graph.Dispatches[i], arena);
+            enc.End();
+            enc.CommitAndWait();
+        }
+        FromStorage((byte*)arena.Contents + _outOff, _outHost.AsSpan(0, _outFloats), Es);
+    }
 
     /// <summary>Write input into the arena and run all dispatches.</summary>
     public void Run()
     {
-        ToStorage(_inHost, (byte*)Arena.Contents + _inOff);
+        if (_segs is not null) { RunSegments(); return; }
+        bool prof = EngineProfile.Enabled;
+        long t0 = prof ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        MtlBuffer arena = Arena;
+        ToStorage(_inHost.AsSpan(0, _inFloats), (byte*)arena.Contents + _inOff, Es);
+        long t1 = prof ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         using var pool = AutoReleasePool.Create();
         var enc = _dev.BeginCommands();
-        RecordCompute(enc);
+        foreach (var d in _graph.Dispatches)
+            RecordOne(enc, _graph, d, arena);
         enc.End();
+        long t2 = prof ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         enc.CommitAndWait();
-        FromStorage((byte*)Arena.Contents + _outOff, _outHost);
+        long t3 = prof ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        FromStorage((byte*)arena.Contents + _outOff, _outHost.AsSpan(0, _outFloats), Es);
+        if (prof)
+        {
+            EngineProfile.AddOp("MtlToStorage", t1 - t0);
+            EngineProfile.AddOp("MtlRecord", t2 - t1);
+            EngineProfile.AddOp("MtlGpuWait", t3 - t2);
+            EngineProfile.AddOp("MtlFromStorage", System.Diagnostics.Stopwatch.GetTimestamp() - t3);
+        }
     }
 
     public void Dispose()
     {
-        Arena.Dispose();
+        _ownArena?.Dispose();
         _graph.Release();
     }
 }

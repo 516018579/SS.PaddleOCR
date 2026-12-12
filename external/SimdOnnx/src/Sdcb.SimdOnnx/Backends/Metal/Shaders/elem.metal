@@ -21,6 +21,39 @@ kernel void unary(device const half* x [[buffer(0)]],
     o[gid] = half(r);
 }
 
+// ---- binary op codes (EwOp): 0 add 1 sub 2 mul 3 div 4 min 5 max 6 pow 7 mod (divisor's sign) 8 fmod
+// 9 eq 10 lt 11 gt 12 le 13 ge 14 and 15 or 16 xor 17 ne; comparisons and logic give 1 / 0 ----
+static inline float ewop(uint op, float a, float b)
+{
+    if (op == 0u) return a + b;
+    if (op == 1u) return a - b;
+    if (op == 2u) return a * b;
+    if (op == 3u) return a / b;
+    if (op == 4u) return min(a, b);
+    if (op == 5u) return max(a, b);
+    if (op == 6u) return b == 2.0f ? a * a : pow(a, b);
+    if (op == 7u) return b == 0.0f ? 0.0f : a - floor(a / b) * b;
+    if (op == 8u) return b == 0.0f ? 0.0f : a - trunc(a / b) * b;
+    if (op == 9u) return a == b ? 1.0f : 0.0f;
+    if (op == 10u) return a < b ? 1.0f : 0.0f;
+    if (op == 11u) return a > b ? 1.0f : 0.0f;
+    if (op == 12u) return a <= b ? 1.0f : 0.0f;
+    if (op == 13u) return a >= b ? 1.0f : 0.0f;
+    if (op == 14u) return a != 0.0f && b != 0.0f ? 1.0f : 0.0f;
+    if (op == 15u) return a != 0.0f || b != 0.0f ? 1.0f : 0.0f;
+    if (op == 16u) return (a != 0.0f) != (b != 0.0f) ? 1.0f : 0.0f;
+    return a != b ? 1.0f : 0.0f;
+}
+
+static inline float4 ewop4(uint op, float4 a, float4 b)
+{
+    if (op == 0u) return a + b;
+    if (op == 1u) return a - b;
+    if (op == 2u) return a * b;
+    if (op == 3u) return a / b;
+    return float4(ewop(op, a.x, b.x), ewop(op, a.y, b.y), ewop(op, a.z, b.z), ewop(op, a.w, b.w));
+}
+
 // ---- ew2: elementwise binary + act, rank<=4 broadcast ----
 struct PcEw2 {
     uint n, s0, s1, s2;
@@ -40,7 +73,7 @@ kernel void ew2(device const half* a [[buffer(0)]],
     uint d2 = r1 / p.s2, d3 = r1 % p.s2;
     float va = float(a[d0 * p.as0 + d1 * p.as1 + d2 * p.as2 + d3 * p.as3]);
     float vb = float(b[d0 * p.bs0 + d1 * p.bs1 + d2 * p.bs2 + d3 * p.bs3]);
-    float v = p.op == 0u ? va + vb : p.op == 1u ? va - vb : p.op == 2u ? va * vb : va / vb;
+    float v = ewop(p.op, va, vb);
     if (p.act == 1u) v = max(v, 0.0f);
     else if (p.act == 2u) v = 1.0f / (1.0f + exp(-v));
     o[gid] = half(v);
@@ -55,14 +88,28 @@ kernel void ew2v(device const half4* a [[buffer(0)]],
                  uint gid [[thread_position_in_grid]])
 {
     if (gid >= p.nv4) return;
-    float4 va = float4(a[gid]), vb = float4(b[gid]), v;
-    if (p.op == 0u) v = va + vb;
-    else if (p.op == 1u) v = va - vb;
-    else if (p.op == 2u) v = va * vb;
-    else v = va / vb;
+    float4 va = float4(a[gid]), vb = float4(b[gid]), v = ewop4(p.op, va, vb);
     if (p.act == 1u) v = max(v, float4(0.0f));
     else if (p.act == 2u) v = 1.0f / (1.0f + exp(-v));
     o[gid] = half4(v);
+}
+
+// ---- ew2c4: dense [n,h,w,c] op per-(image, channel) vector [n,1,1,c], vec4 over channels ----
+// d = dense operand, v = vector operand (image stride vs4 in half4); swap: the vector is the left operand.
+struct PcEw2c { uint nv4, c4, hwc4, vs4, op, act, swap; };
+kernel void ew2c4(device const half4* d [[buffer(0)]],
+                  device const half4* v [[buffer(1)]],
+                  device half4* o [[buffer(2)]],
+                  constant PcEw2c& p [[buffer(3)]],
+                  uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.nv4) return;
+    float4 va = float4(d[gid]), vb = float4(v[(gid / p.hwc4) * p.vs4 + gid % p.c4]), r;
+    if (p.swap != 0u) { float4 t = va; va = vb; vb = t; }
+    r = ewop4(p.op, va, vb);
+    if (p.act == 1u) r = max(r, float4(0.0f));
+    else if (p.act == 2u) r = 1.0f / (1.0f + exp(-r));
+    o[gid] = half4(r);
 }
 
 // ---- transpose: rank<=4 permute ----
@@ -108,8 +155,144 @@ kernel void unary2(device const half* x [[buffer(0)]],
     if (p.mode == 0u) r = v >= 0.0f ? v : v * p.a;
     else if (p.mode == 1u) r = p.b * precise::tanh(clamp(v * p.a, -15.0f, 15.0f));
     else if (p.mode == 2u) r = min(max(v, p.a), p.b);
-    else r = v * p.a + p.b;
+    else if (p.mode == 3u) r = v * p.a + p.b;
+    else
+    {
+        // 4 + UnaryKind (ExecOp.Unary): exp log floor ceil neg abs reciprocal round sign sqrt pow trunc not bool sin cos softplus
+        uint k = p.mode - 4u;
+        if (k == 0u) r = exp(v);
+        else if (k == 1u) r = log(v);
+        else if (k == 2u) r = floor(v);
+        else if (k == 3u) r = ceil(v);
+        else if (k == 4u) r = -v;
+        else if (k == 5u) r = abs(v);
+        else if (k == 6u) r = 1.0f / v;
+        else if (k == 7u) r = rint(v);
+        else if (k == 8u) r = sign(v);
+        else if (k == 9u) r = sqrt(v);
+        else if (k == 10u)
+        {
+            float m = precise::pow(fabs(v), p.a);
+            bool integral = p.a == floor(p.a), odd = integral && fmod(fabs(p.a), 2.0f) == 1.0f;
+            r = v < 0.0f ? (integral ? (odd ? -m : m) : NAN) : (v == 0.0f && p.a == 0.0f ? 1.0f : m);
+        }
+        else if (k == 11u) r = trunc(v);
+        else if (k == 12u) r = v == 0.0f ? 1.0f : 0.0f;
+        else if (k == 13u) r = v != 0.0f ? 1.0f : 0.0f;
+        else if (k == 14u) r = sin(v);
+        else if (k == 15u) r = cos(v);
+        else r = v > 20.0f ? v : log(1.0f + exp(v));
+    }
     o[gid] = half(r);
+}
+
+// ---- where3: o = c != 0 ? x : y, rank<=4 broadcast ----
+struct PcWhere3 {
+    uint n, s0, s1, s2;
+    uint cs0, cs1, cs2, cs3;
+    uint xs0, xs1, xs2, xs3;
+    uint ys0, ys1, ys2, ys3;
+};
+kernel void where3(device const half* c [[buffer(0)]],
+                   device const half* x [[buffer(1)]],
+                   device const half* y [[buffer(2)]],
+                   device half* o [[buffer(3)]],
+                   constant PcWhere3& p [[buffer(4)]],
+                   uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n) return;
+    uint d0 = gid / p.s0, r0 = gid % p.s0;
+    uint d1 = r0 / p.s1, r1 = r0 % p.s1;
+    uint d2 = r1 / p.s2, d3 = r1 % p.s2;
+    float vc = float(c[d0 * p.cs0 + d1 * p.cs1 + d2 * p.cs2 + d3 * p.cs3]);
+    o[gid] = vc != 0.0f ? x[d0 * p.xs0 + d1 * p.xs1 + d2 * p.xs2 + d3 * p.xs3]
+                        : y[d0 * p.ys0 + d1 * p.ys1 + d2 * p.ys2 + d3 * p.ys3];
+}
+
+// ---- gridsample: ONNX GridSample (2-D), x NHWC [N,H,W,C] at grid [N,Ho,Wo,2] -> NHWC [N,Ho,Wo,C] ----
+// flags: bit0 nearest (else bilinear), bit1 border padding (else zeros), bit2 align_corners
+struct PcGridSample { uint n, c, ih, iw, oh, ow, flags; };
+static inline float gs_unnorm(float v, uint size, uint flags)
+{
+    return (flags & 4u) != 0u ? (v + 1.0f) * 0.5f * float(size - 1u) : ((v + 1.0f) * float(size) - 1.0f) * 0.5f;
+}
+static inline float gs_tap(device const half* x, uint base, int yy, int xx, uint ch, constant PcGridSample& p)
+{
+    if (yy < 0 || xx < 0 || yy >= int(p.ih) || xx >= int(p.iw)) return 0.0f;
+    return float(x[base + (uint(yy) * p.iw + uint(xx)) * p.c + ch]);
+}
+kernel void gridsample(device const half* x [[buffer(0)]],
+                       device const half* g [[buffer(1)]],
+                       device half* o [[buffer(2)]],
+                       constant PcGridSample& p [[buffer(3)]],
+                       uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n * p.oh * p.ow * p.c) return;
+    uint ch = gid % p.c, px = gid / p.c;
+    uint b = px / (p.oh * p.ow);
+    float fx = gs_unnorm(float(g[2u * px]), p.iw, p.flags), fy = gs_unnorm(float(g[2u * px + 1u]), p.ih, p.flags);
+    bool border = (p.flags & 2u) != 0u;
+    if (border)
+    {
+        fx = clamp(fx, 0.0f, float(p.iw - 1u));
+        fy = clamp(fy, 0.0f, float(p.ih - 1u));
+    }
+    uint base = b * p.ih * p.iw * p.c;
+    float v;
+    if ((p.flags & 1u) != 0u)
+        v = gs_tap(x, base, int(rint(fy)), int(rint(fx)), ch, p);
+    else if (!(fx > -2.0f && fx < float(p.iw) + 1.0f && fy > -2.0f && fy < float(p.ih) + 1.0f))
+        v = 0.0f;
+    else
+    {
+        float x0f = floor(fx), y0f = floor(fy);
+        float dx = fx - x0f, dy = fy - y0f;
+        int x0 = int(x0f), y0 = int(y0f);
+        int x1 = x0 + 1, y1 = y0 + 1;
+        if (border) { x1 = min(x1, int(p.iw) - 1); y1 = min(y1, int(p.ih) - 1); }
+        v = (1.0f - dy) * ((1.0f - dx) * gs_tap(x, base, y0, x0, ch, p) + dx * gs_tap(x, base, y0, x1, ch, p))
+            + dy * ((1.0f - dx) * gs_tap(x, base, y1, x0, ch, p) + dx * gs_tap(x, base, y1, x1, ch, p));
+    }
+    o[gid] = half(v);
+}
+
+// ---- s2b: NHWC SpaceToBatch (dir 0, zeros past h / w) / BatchToSpace (dir 1, cropped) ----
+struct PcS2b { uint total, c, h, w, b, hs, ws, dir; };
+kernel void s2b(device const half* x [[buffer(0)]],
+                device half* o [[buffer(1)]],
+                constant PcS2b& p [[buffer(2)]],
+                uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.total) return;
+    uint ch = gid % p.c, px = gid / p.c;
+    if (p.dir == 0u)
+    {
+        uint bx = px % p.ws, r = px / p.ws;
+        uint a = r % p.hs, bi = r / p.hs;
+        uint j = bi % p.b, ii = (bi / p.b) % p.b, img = bi / (p.b * p.b);
+        uint y = a * p.b + ii, xx = bx * p.b + j;
+        o[gid] = y < p.h && xx < p.w ? x[((img * p.h + y) * p.w + xx) * p.c + ch] : half(0.0h);
+    }
+    else
+    {
+        uint xx = px % p.w, r = px / p.w;
+        uint y = r % p.h, img = r / p.h;
+        uint bi = (img * p.b + y % p.b) * p.b + xx % p.b;
+        o[gid] = x[((bi * p.hs + y / p.b) * p.ws + xx / p.b) * p.c + ch];
+    }
+}
+
+// ---- prelu: one slope per channel, storage [outer, C, inner] (inner = 1 for channels-last) ----
+struct PcPRelu { uint n, c, inner; };
+kernel void prelu(device const half* x [[buffer(0)]],
+                  device const half* s [[buffer(1)]],
+                  device half* o [[buffer(2)]],
+                  constant PcPRelu& p [[buffer(3)]],
+                  uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n) return;
+    float v = float(x[gid]);
+    o[gid] = half(v >= 0.0f ? v : v * float(s[(gid / p.inner) % p.c]));
 }
 
 // ---- d2s: NHWC DepthToSpace (CRD: ch = c b^2 + (y % b) b + x % b; DCR: ((y % b) b + x % b) oc + c) ----
@@ -142,12 +325,13 @@ kernel void s2d(device const half* x [[buffer(0)]],
     o[gid] = x[((n * p.ih + y * p.b + sub / p.b) * p.iw + xo * p.b + sub % p.b) * ic + ch];
 }
 
-// ---- slice: rank<=4 strided slice ----
+// ---- slice: rank<=6 strided slice, dst[k0..k5] = src[sum (start_k + k*step_k) * inStride_k] (as Vulkan) ----
 struct PcSlice {
-    uint n, os0, os1, os2;
-    uint st0, st1, st2, st3;
-    uint sp0, sp1, sp2, sp3;
-    uint is0, is1, is2, is3;
+    uint n;
+    uint os[5];      // out strides of dims 0..4 (dim 5 stride = 1)
+    uint st[6];      // start per out dim
+    uint sp[6];      // step per out dim
+    uint is[6];      // in strides
 };
 kernel void slice(device const half* x [[buffer(0)]],
                   device half* o [[buffer(1)]],
@@ -155,11 +339,15 @@ kernel void slice(device const half* x [[buffer(0)]],
                   uint gid [[thread_position_in_grid]])
 {
     if (gid >= p.n) return;
-    uint d0 = gid / p.os0, r0 = gid % p.os0;
-    uint d1 = r0 / p.os1, r1 = r0 % p.os1;
-    uint d2 = r1 / p.os2, d3 = r1 % p.os2;
-    o[gid] = x[(p.st0 + d0 * p.sp0) * p.is0 + (p.st1 + d1 * p.sp1) * p.is1
-             + (p.st2 + d2 * p.sp2) * p.is2 + (p.st3 + d3 * p.sp3) * p.is3];
+    uint r = gid, src = 0u;
+    for (int k = 0; k < 5; k++)
+    {
+        uint dk = r / p.os[k];
+        r -= dk * p.os[k];
+        src += (p.st[k] + dk * p.sp[k]) * p.is[k];
+    }
+    src += (p.st[5] + r * p.sp[5]) * p.is[5];
+    o[gid] = x[src];
 }
 
 // ---- concat_ax: copy one input into dst at axis offset ----
@@ -176,12 +364,25 @@ kernel void concat_ax(device const half* x [[buffer(0)]],
     o[(oi * p.dstAxis + a + p.axisOff) * p.inner + ii] = x[gid];
 }
 
-// ---- pad: rank-4 all-dims pad, constant or reflect ----
+// ---- concat_ax4: concat_ax on half4 groups (the caller keeps groups inside one axis slice) ----
+kernel void concat_ax4(device const half4* x [[buffer(0)]],
+                       device half4* o [[buffer(1)]],
+                       constant PcConcat& p [[buffer(2)]],
+                       uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n) return;
+    uint ii = gid % p.inner;
+    uint a = (gid / p.inner) % p.srcAxis;
+    uint oi = gid / (p.inner * p.srcAxis);
+    o[(oi * p.dstAxis + a + p.axisOff) * p.inner + ii] = x[gid];
+}
+
+// ---- pad: rank-4 all-dims pad, constant, reflect or edge ----
 struct PcPad {
     uint id0, id1, id2, id3;
     uint od0, od1, od2, od3;
     uint pb0, pb1, pb2, pb3;
-    uint mode;          // 0 const 1 reflect
+    uint mode;          // 0 const 1 reflect 2 edge
     float value;
 };
 static inline int padcoord(uint oidx, uint pb, uint idim, uint mode, thread bool& miss)
@@ -190,7 +391,7 @@ static inline int padcoord(uint oidx, uint pb, uint idim, uint mode, thread bool
     if (uint(s) >= idim)
     {
         if (mode == 0u) { miss = true; return 0; }
-        s = mirror1(s, int(idim));
+        s = mode == 2u ? clamp(s, 0, int(idim) - 1) : mirror1(s, int(idim));
     }
     miss = false; return s;
 }
@@ -226,8 +427,9 @@ kernel void bilinear(device const half* x [[buffer(0)]],
     if (gid >= p.c * p.oh * p.ow) return;
     uint ch = gid % p.c, px = gid / p.c;
     uint ox = px % p.ow, oy = px / p.ow;
-    float fy = (float(oy) + 0.5f) / p.shy - 0.5f;
-    float fx = (float(ox) + 0.5f) / p.shx - 0.5f;
+    bool ac = (p.flags & 8u) != 0u;   // align_corners: sh = source step (in - 1) / (out - 1)
+    float fy = ac ? float(oy) * p.shy : (float(oy) + 0.5f) / p.shy - 0.5f;
+    float fx = ac ? float(ox) * p.shx : (float(ox) + 0.5f) / p.shx - 0.5f;
     int fy0 = int(floor(fy)), fx0 = int(floor(fx));
     float dy = fy - float(fy0), dx = fx - float(fx0);
     uint y0 = uint(clamp(fy0, 0, int(p.ih) - 1)), x0 = uint(clamp(fx0, 0, int(p.iw) - 1));
@@ -255,8 +457,9 @@ kernel void bilinear4(device const half4* x [[buffer(0)]],
     if (gid >= c4 * p.oh * p.ow) return;
     uint ch = gid % c4, px = gid / c4;
     uint ox = px % p.ow, oy = px / p.ow;
-    float fy = (float(oy) + 0.5f) / p.shy - 0.5f;
-    float fx = (float(ox) + 0.5f) / p.shx - 0.5f;
+    bool ac = (p.flags & 8u) != 0u;   // align_corners: sh = source step (in - 1) / (out - 1)
+    float fy = ac ? float(oy) * p.shy : (float(oy) + 0.5f) / p.shy - 0.5f;
+    float fx = ac ? float(ox) * p.shx : (float(ox) + 0.5f) / p.shx - 0.5f;
     int fy0 = int(floor(fy)), fx0 = int(floor(fx));
     float dy = fy - float(fy0), dx = fx - float(fx0);
     uint y0 = uint(clamp(fy0, 0, int(p.ih) - 1)), x0 = uint(clamp(fx0, 0, int(p.iw) - 1));
@@ -511,4 +714,40 @@ kernel void attn_d64(device const half* q [[buffer(0)]], device const half* k [[
     threadgroup float kt[32 * 64], vt[32 * 64];
     uint tid = lid.x;
     attn_body<64, 32>(q, k, v, o, p, wg, tid, kt, vt);
+}
+
+// ---- reduce: [outer, r, inner] -> [outer, inner], fp32 accumulation; kind 0 sum, 1 mean, 2 max, 3 min ----
+struct PcReduce { uint outs, r, inner, kind; };
+static inline float reduce_comb(float a, float b, uint kind)
+{
+    return kind <= 1u ? a + b : kind == 2u ? max(a, b) : min(a, b);
+}
+// one thread per output, a serial loop over r (strided columns or short rows)
+kernel void reduce(device const half* x [[buffer(0)]],
+                   device half* o [[buffer(1)]],
+                   constant PcReduce& p [[buffer(2)]],
+                   uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.outs) return;
+    uint ou = gid / p.inner, in_ = gid % p.inner;
+    uint base = ou * p.r * p.inner + in_;
+    float a = float(x[base]);
+    for (uint j = 1u; j < p.r; j++) a = reduce_comb(a, float(x[base + j * p.inner]), p.kind);
+    o[gid] = half(p.kind == 1u ? a / float(p.r) : a);
+}
+// contiguous rows (inner == 1): one simdgroup per row, 8 rows per threadgroup
+kernel void reduce_rows(device const half* x [[buffer(0)]],
+                        device half* o [[buffer(1)]],
+                        constant PcReduce& p [[buffer(2)]],
+                        uint wg [[threadgroup_position_in_grid]],
+                        uint tid [[thread_position_in_threadgroup]])
+{
+    uint lane = tid & 31u;
+    uint row = wg * 8u + (tid >> 5);
+    if (row >= p.outs) return;
+    uint base = row * p.r;
+    float a = p.kind <= 1u ? 0.0f : float(x[base]);
+    for (uint j = lane; j < p.r; j += 32u) a = reduce_comb(a, float(x[base + j]), p.kind);
+    a = p.kind <= 1u ? simd_sum(a) : p.kind == 2u ? simd_max(a) : simd_min(a);
+    if (lane == 0u) o[row] = half(p.kind == 1u ? a / float(p.r) : a);
 }

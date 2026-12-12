@@ -68,8 +68,18 @@ internal sealed class MetalBackend : IDisposable
                 return gg;
             }
         }
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         ExecPlan plan = GraphCompiler.Compile(m, shape, opt);
-        var g = new MtlGraphModel(Dev, plan, constKey: m);
+        long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+        // fp16 storage holds integers exactly only up to 2048 and quantizes grid coordinates: a plan with exact
+        // values (runtime integers, GridSample grids, CompileOptions.ExactStorage) runs on the fp32-storage
+        // variant of every kernel, as on Vulkan
+        var g = new MtlGraphModel(Dev, plan, constKey: m, f16: !plan.ExactStorage);
+        if (EngineProfile.Enabled)
+        {
+            EngineProfile.AddOp("MtlCompilePlan", t1 - t0);
+            EngineProfile.AddOp("MtlBuildGraph", System.Diagnostics.Stopwatch.GetTimestamp() - t1);
+        }
         lock (_gate)
         {
             if (_graphs.TryGetValue(key, out var won)) { g.Release(); won.Acquire(); return won; }
@@ -86,7 +96,7 @@ internal sealed class MetalBackend : IDisposable
             return g;
         }
     }
-    private const int MaxGraphs = 32;
+    private const int MaxGraphs = 256;
 
     /// <summary>Alias: acquires the graph for the caller (caller must Release).</summary>
     internal MtlGraphModel AcquireGraph(OnnxModel m, int[] shape, bool physIo, EngineExtensions? ext = null)
@@ -95,11 +105,26 @@ internal sealed class MetalBackend : IDisposable
     /// <summary>The device's name.</summary>
     public string DeviceName => Dev.Name;
 
-    /// <summary>A session over the graph of <paramref name="m"/> at <paramref name="shape"/> under explicit options.</summary>
-    public MtlInferenceSession NewSession(OnnxModel m, int[] shape, CompileOptions opt)
+    /// <summary>A session over the graph of <paramref name="m"/> at <paramref name="shape"/> under explicit options;
+    /// with <paramref name="arena"/> it borrows that grow-only arena instead of owning one.</summary>
+    public MtlInferenceSession NewSession(OnnxModel m, int[] shape, CompileOptions opt, MtlArena? arena = null)
     {
         MtlGraphModel g = GraphFor(m, shape, opt);
-        try { return new MtlInferenceSession(Dev, g.Plan, g); }
+        try { return new MtlInferenceSession(Dev, g.Plan, g, arena); }
+        finally { g.Release(); }
+    }
+
+    /// <summary>A grow-only arena for sessions that never run concurrently.</summary>
+    public MtlArena CreateArena() => new(Dev);
+
+    /// <summary>A reusable multi-unit batch (see <see cref="MtlBatch"/>).</summary>
+    public MtlBatch CreateBatch() => new(this);
+
+    /// <summary>Output shape of the graph of <paramref name="m"/> at <paramref name="shape"/> (compiles and caches it).</summary>
+    public int[] OutputShape(OnnxModel m, int[] shape, CompileOptions opt)
+    {
+        MtlGraphModel g = GraphFor(m, shape, opt);
+        try { return g.Plan.Values[g.Plan.OutputValue].Shape; }
         finally { g.Release(); }
     }
 

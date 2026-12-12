@@ -114,6 +114,7 @@ internal static unsafe partial class Nhwc
 
     /// <summary><see cref="DenseRow"/> on PackedSimd: kh taps over NHWC kernel-row runs (kw·ic contiguous
     /// floats, see <see cref="DenseRowNeon"/>); border-crossing runs are gathered, constant-pad rows read PadVec.</summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     internal static void DenseRowPk(in DenseArgs a, int y, int blk, float* orow, float* arow)
     {
         int kh = a.Kh, kw = a.Kw, ic = a.Ic, ow = a.Ow, oc = a.Oc, run = kw * ic;
@@ -149,13 +150,14 @@ internal static unsafe partial class Nhwc
                     ptrs[ky * PkTile + i] = p;
                 }
             }
-            long o = (long)x0 * oc + blk * Ob;
+            long o = (long)x0 * a.Ldo + blk * Ob;
             TilePkK(ptrs, PkTile, kh, run, (long)run * Ob, wb, bb, part, Ob);
-            StorePk(part, rows, orow + o, arow != null ? arow + o : null, oc, lanes, a.Act);
+            StorePk(part, rows, orow + o, arow != null ? arow + o : null, a.Ldo, lanes, a.Act);
         }
     }
 
     /// <summary><see cref="Gemm"/> on PackedSimd: <see cref="PkTile"/>-row tiles, 12 per task sharing one weight panel walk.</summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     internal static void GemmPk(ReadOnlySpan<float> a, int m, int k, Span<float> dst, int n, NhwcConvPlan kp, ActivationKind act)
     {
         const int G = 12;
@@ -163,7 +165,7 @@ internal static unsafe partial class Nhwc
         fixed (float* ap0 = a, dp0 = dst, wp0 = kp.W, bp0 = kp.Bias)
         {
             float* ap = ap0, dp = dp0, wp = wp0, bp = bp0;
-            For(groups * nb, (long)m * n * k / 64, t =>
+            For(groups * nb, (long)m * n * k / 64, [MethodImpl(MethodImplCompat.AggressiveOptimization)] (t) =>
             {
                 int g = t / nb, blk = t % nb;
                 float** ptrs = stackalloc float*[PkTile];
@@ -178,6 +180,25 @@ internal static unsafe partial class Nhwc
                     StorePk(part, rows, dp + (long)m0 * n + blk * Ob, null, n, lanes, act);
                 }
             });
+        }
+    }
+
+    /// <summary>PackedSimd <see cref="GemmSchedule"/> strip: tiles [t0, t1) × oc block blk over the whole K
+    /// (no K blocking on this tier: the kernel has no accumulate mode), as <see cref="GemmPk"/> does per task.</summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
+    internal static void GStripPk(in GemmArgs g, int t0, int t1, int blk)
+    {
+        int m = g.M, k = g.K, n = g.N, lanes = Math.Min(Ob, n - blk * Ob);
+        float** ptrs = stackalloc float*[PkTile];
+        float* part = stackalloc float[PkTile * Ob];
+        float* wb = g.W + (long)blk * k * Ob, bb = g.Bias + blk * Ob;
+        for (int tile = t0; tile < t1; tile++)
+        {
+            int m0 = tile * PkTile, rows = Math.Min(PkTile, m - m0);
+            for (int i = 0; i < PkTile; i++) ptrs[i] = g.A + (long)(m0 + Math.Min(i, rows - 1)) * k;
+            TilePkK(ptrs, PkTile, 1, k, (long)k * Ob, wb, bb, part, Ob);
+            long o = (long)m0 * n + blk * Ob;
+            StorePk(part, rows, g.Dst + o, g.Add == null ? null : g.Add + o, n, lanes, g.Act);
         }
     }
 

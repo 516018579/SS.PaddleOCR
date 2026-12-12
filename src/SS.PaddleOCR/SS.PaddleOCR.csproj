@@ -2,9 +2,12 @@
   <PropertyGroup>
     <TargetFrameworks>net10.0;netstandard2.0</TargetFrameworks>
     <AssemblyName>SS.PaddleOCR</AssemblyName>
-    <PackageId>SS.PaddleOCR</PackageId>
     <RootNamespace>SS.PaddleOCR</RootNamespace>
+    <PackageId>SS.PaddleOCR</PackageId>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- ship the XML docs in the package; members without docs (mostly V6 records) are not warned about -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>

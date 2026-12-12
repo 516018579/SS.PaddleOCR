@@ -72,21 +72,24 @@ internal static unsafe partial class Nhwc
     {
         public readonly float* Src, U, Bias, PadVec;
         public readonly int Ih, Iw, Ic, Oh, Ow, Oc, Tw, T, Nb, PadT, PadL;
-        public readonly bool Reflect, Avx, Avx512, Pk;
+        /// <summary>Floats between output pixels (oc, or more for a channel slice of a concat).</summary>
+        public readonly int Ldo;
+        public readonly bool Reflect, Avx, Avx512, Pk, Sse;
         public readonly ActivationKind Act;
 
         public WinoArgs(float* src, float* u, float* bias, float* padVec, int ih, int iw, int ic,
-            int oh, int ow, int oc, int nb, ConvP p)
+            int oh, int ow, int oc, int nb, ConvP p, int ldo = 0)
         {
             Src = src; U = u; Bias = bias; PadVec = padVec;
-            Ih = ih; Iw = iw; Ic = ic; Oh = oh; Ow = ow; Oc = oc; Nb = nb;
+            Ih = ih; Iw = iw; Ic = ic; Oh = oh; Ow = ow; Oc = oc; Nb = nb; Ldo = ldo > 0 ? ldo : oc;
             Tw = (ow + 3) / 4;
             Avx512 = UseAvx512;
             Avx = UseAvx;
             Pk = UsePacked;
+            Sse = UseSse;
             // V block ~256 KB (AVX2); the AVX-512 tier (Tile5-row x 32-oc GEMM tiles) measured
             // best at ~64 KB on Zen 5, NEON at ~16 KB (one Tile row for ic >= 32: four RK3399 A53s share 512 KB L2)
-            int tr = Avx512 ? Tile5 : Pk ? PkTile : Tile, vBudget = Avx512 ? 16384 : UseNeon ? 4096 : 65536;
+            int tr = Avx512 ? Tile5 : Pk ? PkTile : Sse ? SseTile : Tile, vBudget = Avx512 ? 16384 : UseNeon ? 4096 : Sse ? 32768 : 65536;
             T = Math.Clamp(vBudget / (36 * ic) / tr * tr, tr, 60 / tr * tr);
             PadT = p.Pads[0]; PadL = p.Pads[1];
             Reflect = p.PadMode == PadMode.Reflect;
@@ -94,15 +97,16 @@ internal static unsafe partial class Nhwc
         }
     }
 
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     internal static void WinogradConv(ReadOnlySpan<float> src, int ih, int iw, int ic,
-        Span<float> dst, int oh, int ow, int oc, ConvP p, NhwcConvPlan kp, ReadOnlySpan<float> add)
+        Span<float> dst, int oh, int ow, int oc, ConvP p, NhwcConvPlan kp, ReadOnlySpan<float> add, int ldo = 0)
     {
         float[] padVec = new float[ic];
         Array.Fill(padVec, p.PadValue);
         bool hasAdd = !add.IsEmpty;
         fixed (float* sp = src, dp0 = dst, ap0 = add, up = kp.WinoU, bp = kp.Bias, pv = padVec)
         {
-            var a = new WinoArgs(sp, up, bp, pv, ih, iw, ic, oh, ow, oc, kp.Blocks, p);
+            var a = new WinoArgs(sp, up, bp, pv, ih, iw, ic, oh, ow, oc, kp.Blocks, p, ldo);
             int nt = (oh + 3) / 4 * a.Tw, chunks = (nt + a.T - 1) / a.T;
             float* dp = dp0, ap = hasAdd ? ap0 : null;
             if (UseNeon && 36L * a.Nb * ic * Ob > NeonWinoUFloats)
@@ -110,7 +114,12 @@ internal static unsafe partial class Nhwc
                 WinogradGrouped(a, dp, ap);
                 return;
             }
-            For(chunks, (long)oh * ow * oc * ic, chunk =>
+            if (WinoBatchedFor(a))
+            {
+                WinogradBatched(a, dp, ap);
+                return;
+            }
+            For(chunks, (long)oh * ow * oc * ic, [MethodImpl(MethodImplCompat.AggressiveOptimization)] (chunk) =>
             {
                 int t0 = chunk * a.T;
                 WinoTiles(a, t0, Math.Min(a.T, nt - t0), dp, ap, 0);
@@ -123,12 +132,13 @@ internal static unsafe partial class Nhwc
     /// <paramref name="dp"/> whose row 0 is output row <paramref name="rowBase"/> (rows past
     /// Oh are skipped). Every tile's math is independent of how tiles are grouped.
     /// </summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     internal static void WinoTiles(in WinoArgs a, int t0, int tn, float* dp, float* ap, int rowBase)
     {
         int ic = a.Ic, T = a.T, tw = a.Tw, nb = a.Nb, oc = a.Oc, ow = a.Ow, oh = a.Oh;
-        bool avx = a.Avx, avx512 = a.Avx512, pk = a.Pk;
+        bool avx = a.Avx, avx512 = a.Avx512, pk = a.Pk, sse = a.Sse;
         // AVX-512: Tile5-row x 32-oc GEMM tiles over block pairs; M rows hold both blocks
-        int tr = avx512 ? Tile5 : pk ? PkTile : Tile, step = avx512 ? 2 : 1, mRow = step * Ob;
+        int tr = avx512 ? Tile5 : pk ? PkTile : sse ? SseTile : Tile, step = avx512 ? 2 : 1, mRow = step * Ob;
         int vSize = 36 * T * ic, mSize = 36 * T * mRow;
         int need = vSize + mSize + 16 * Ob + 2 * Ob;
         float[] buf = t_wino is { } tb && tb.Length >= need ? tb : (t_wino = new float[need]);
@@ -166,11 +176,12 @@ internal static unsafe partial class Nhwc
                     {
                         int rows = Math.Min(tr, tn - r0);
                         for (int i = 0; i < tr; i++) ptrs[i] = vx + (long)(r0 + Math.Min(i, rows - 1)) * ic;
-                        // AVX2 / NEON / PackedSimd write all tr rows into M (T is a multiple of tr); rows past tn are never read
+                        // AVX2 / NEON / PackedSimd / SSE write all tr rows into M (T is a multiple of tr); rows past tn are never read
                         if (avx512) Tile512(ptrs, nblk, 1, ic, wb, (long)ic * Ob, zero, mx + (long)r0 * mRow);
                         else if (avx) TileAvxK(ptrs, 1, ic, wb, zero, mx + (long)r0 * Ob, Ob);
                         else if (UseNeon) TileNeonK(ptrs, 1, ic, wb, zero, mx + (long)r0 * Ob, Ob);
                         else if (pk) TilePkK(ptrs, PkTile, 1, ic, (long)ic * Ob, wb, zero, mx + (long)r0 * Ob, Ob);
+                        else if (sse) TileSseK(ptrs, SseTile, 1, ic, (long)ic * Ob, wb, zero, mx + (long)r0 * Ob, Ob);
                         else TileVec(ptrs, rows, 1, ic, wb, zero, mx + (long)r0 * Ob, null, Ob, Ob, ActivationKind.None);
                     }
                 }
@@ -178,21 +189,24 @@ internal static unsafe partial class Nhwc
                 {
                     int blk = blk0 + h;
                     WinoOutput(M + h * Ob, (long)T * mRow, mRow, tn, t0, tw, oh, ow, oc, blk * Ob, a.Bias + blk * Ob,
-                        dp, ap, rowBase, a.Act, tmp, avx, avx512);
+                        dp, ap, rowBase, a.Act, tmp, avx, avx512, a.Ldo);
                 }
             }
         }
     }
 
     /// <summary>Output transform + bias/residual/activation epilogue of one 16-oc block for tn tiles;
-    /// tile t's 36 products are m[xi*mStride + t*mRow + 0..15].</summary>
+    /// tile t's 36 products are m[xi*mStride + t*mRow + 0..15]. Output (and addend) pixels are <paramref name="ldo"/>
+    /// floats apart.</summary>
+    [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     internal static void WinoOutput(float* m, long mStride, int mRow, int tn, int t0, int tw, int oh, int ow, int oc,
-        int ocOff, float* bb, float* dp, float* ap, int rowBase, ActivationKind act, float* tmp, bool avx, bool avx512)
+        int ocOff, float* bb, float* dp, float* ap, int rowBase, ActivationKind act, float* tmp, bool avx, bool avx512, int ldo)
     {
         int lanes = Math.Min(Ob, oc - ocOff);
         bool fast512 = avx512 && lanes == Ob && act is ActivationKind.None or ActivationKind.Relu;
         bool fastNeon = UseNeon && lanes == Ob;
         bool fastPk = UsePacked && lanes == Ob;
+        bool fastSse = UseSse && lanes == Ob;
         for (int t = 0; t < tn; t++)
         {
             int ty = (t0 + t) / tw, tx = (t0 + t) % tw;
@@ -206,7 +220,7 @@ internal static unsafe partial class Nhwc
                 {
                     int ox = tx * 4 + px;
                     if (ox >= ow) break;
-                    long o = ((long)(oy - rowBase) * ow + ox) * oc + ocOff;
+                    long o = ((long)(oy - rowBase) * ow + ox) * ldo + ocOff;
                     float* tp = tmp + (py * 4 + px) * Ob;
                     if (fast512)
                     {
@@ -228,6 +242,13 @@ internal static unsafe partial class Nhwc
                             var v = PackedSimd.Add(LdP(tp + l), LdP(bb + l));
                             if (ap != null) v = PackedSimd.Add(v, LdP(ap + o + l));
                             PackedSimd.Store(dp + o + l, ActP(v, act));
+                        }
+                    else if (fastSse)
+                        for (int l = 0; l < Ob; l += 4)
+                        {
+                            var v = Sse.Add(LdSse(tp + l), LdSse(bb + l));
+                            if (ap != null) v = Sse.Add(v, LdSse(ap + o + l));
+                            Sse.Store(dp + o + l, ActSse(v, act));
                         }
                     else if (avx)
                         Store16(dp + o, ap != null ? ap + o : null,

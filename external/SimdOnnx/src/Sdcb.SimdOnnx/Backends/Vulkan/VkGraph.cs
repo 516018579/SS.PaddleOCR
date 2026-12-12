@@ -41,7 +41,7 @@ internal sealed class VkDispatch
 /// shader math, reductions included, is fp32); conv bias and LayerNorm params
 /// stay fp32. Const bytes therefore differ per backend and per precision.
 /// </summary>
-internal sealed class VkGraphModel : IDisposable
+internal sealed partial class VkGraphModel : IDisposable
 {
     private readonly VkDevice _dev;
     private readonly ExecPlan _plan;
@@ -122,6 +122,9 @@ internal sealed class VkGraphModel : IDisposable
                 case ChannelGateP gp:
                     Need(n.In[1], CK.F32); Need(n.In[2], CK.F32);
                     Need(gp.B1, CK.F32); Need(gp.B2, CK.F32);
+                    break;
+                case TopKP or IndexP or ArgP or OneHotP:
+                    foreach (var (iv, f32) in IndexConsts(n)) Need(iv, f32 ? CK.F32 : CK.Raw);
                     break;
                 default:
                     foreach (int iv in n.In) Need(iv, CK.Raw);
@@ -279,31 +282,43 @@ internal sealed class VkGraphModel : IDisposable
         Env.Flag("VK_SMALLDOT") == "0" || plan.Options?.StagedCoopConv == true ? 0
             : dev.CoopMat16 && !dev.CoopLite ? 1L << 18 : 1L << 16;
 
+    /// <summary>The direct dot kernels (conv_dot / conv_kdot / pw_dot; gemm_dot in fp16 plans): fp16 plans on
+    /// <see cref="VkDevice.ConvDot"/> devices, fp32-storage plans on every device (their .spv builds). fp32 plans
+    /// never reach the tensor-core kernels, and the shared-staged conv_tile / gemm fallbacks lose to the dot
+    /// kernels everywhere measured (PP-DocLayoutV4 at 800x800, GPU time: Adreno 750 907 -> 336 ms,
+    /// Radeon 880M 290 -> 156 ms, RTX 3080 Ti 36.5 -> 25.6 ms).
+    /// SIMDONNX_VK_F32DOT=0 keeps fp32 plans on the tiled kernels (A/B).</summary>
+    internal static bool DotKernels(VkDevice dev, bool f16) =>
+        f16 ? dev.ConvDot : Environment.GetEnvironmentVariable("SIMDONNX_VK_F32DOT") != "0";
+
     /// <summary>Small-K pointwise conv (cin &lt;= 128) through pw_dot on devices off the SG16
     /// direct family, within <see cref="SmallDotLimit"/>.</summary>
     [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static bool SmallDotConv(VkDevice dev, bool f16, ExecPlan plan, ExecNode n, ConvP cp)
     {
-        if (!f16 || cp.Group != 1 || cp.Pool is not null || cp.Dilations.Any(d => d != 1)) return false;
+        if ((!f16 && !DotKernels(dev, f16)) || cp.Group != 1 || cp.Pool is not null || cp.Dilations.Any(d => d != 1)) return false;
         if (cp.Kernel[0] != 1 || cp.Kernel[1] != 1 || cp.Strides.Any(s => s != 1) || cp.Pads.Any(q => q != 0)) return false;
         if (cp.Act is not (ActivationKind.None or ActivationKind.Relu or ActivationKind.Gelu or ActivationKind.HardSwish or ActivationKind.Swish)) return false;
         CValue x = plan.Values[n.In[0]];
         if (x.Shape.Length != 4) return false;
         int ic = x.Shape[1], oc = plan.Values[n.In[1]].Shape[0];
         long m = plan.Values[n.Out[0]].ElementCount / oc;
-        // wide-subgroup no-coopmat devices (Adreno): every 1x1 conv, the tiled GEMM is load-bound there
-        if (dev.ConvDot && plan.Options?.StagedCoopConv != true && Env.Flag("VK_SMALLDOT") != "0")
+        // wide-subgroup no-coopmat devices (Adreno) and fp32 plans: every 1x1 conv, the tiled GEMM is load-bound there
+        if (DotKernels(dev, f16) && plan.Options?.StagedCoopConv != true && Env.Flag("VK_SMALLDOT") != "0")
             return ic % 4 == 0 && oc % 4 == 0;
         return ic % 4 == 0 && oc % 4 == 0 && ic <= 128 && m * oc <= SmallDotLimit(dev, plan);
     }
 
     /// <summary>Dense kxk convs on wide-subgroup no-coopmat devices (<see cref="VkDevice.ConvDot"/>,
     /// Adreno) that conv_dot does not take (other kernel sizes, batches, hardswish): conv_kdot, as the
-    /// old OCR engine ran its convk_dot there instead of the shared-staged conv_tile.</summary>
+    /// old OCR engine ran its convk_dot there instead of the shared-staged conv_tile. fp32 plans on other
+    /// devices only with 64-lane default waves (RDNA): conv_gen runs ~0.5 TFLOP/s on the Radeon 880M, conv_kdot
+    /// 2-2.6 (UVDoc 105 -> 38 ms); on the Arc B580 conv_gen is the faster one (UVDoc 31 -> 37 ms with conv_kdot)
+    /// and on the RTX 3080 Ti the two are close.</summary>
     [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     private static bool WideDotConv(VkDevice dev, bool f16, ExecPlan plan, ExecNode n, ConvP cp)
     {
-        if (!dev.ConvDot || !f16 || plan.Options?.StagedCoopConv == true || Env.Flag("VK_SMALLDOT") == "0") return false;
+        if (!DotKernels(dev, f16) || (!dev.ConvDot && dev.SubgroupSize < 64) || plan.Options?.StagedCoopConv == true || Env.Flag("VK_SMALLDOT") == "0") return false;
         if (cp.Group != 1 || cp.Pool is not null || cp.Dilations.Any(d => d != 1)) return false;
         if (cp.PadMode != PadMode.Constant || cp.PadValue != 0f) return false;
         if (cp.Act is not (ActivationKind.None or ActivationKind.Relu or ActivationKind.Gelu or ActivationKind.HardSwish or ActivationKind.Swish)) return false;
@@ -312,7 +327,7 @@ internal sealed class VkGraphModel : IDisposable
         int ic = x.Shape[1], oc = plan.Values[n.In[1]].Shape[0], nb = plan.Values[n.Out[0]].Shape[0];
         if (ic % 4 != 0 || oc % 4 != 0) return false;
         bool k33 = cp.Kernel[0] == 3 && cp.Kernel[1] == 3 && cp.Strides[0] == cp.Strides[1] && cp.Strides[0] is 1 or 2;
-        return !(k33 && nb == 1 && cp.Act is not (ActivationKind.HardSwish or ActivationKind.Swish));   // conv_dot's own case
+        return !(k33 && nb == 1 && cp.Act is not ActivationKind.HardSwish);   // conv_dot's own case
     }
 
     [MethodImpl(MethodImplCompat.AggressiveOptimization)]
@@ -485,6 +500,9 @@ internal sealed class VkGraphModel : IDisposable
 
         switch (n.Op)
         {
+            case ExecOp.Loop:
+                // run by the session between dispatch segments (VkLoop / MtlLoop)
+                return;
             case ExecOp.Copy:
                 output.Add(ND("unary", [Bind(n.In[0]), Bind(n.Out[0])],
                     PcOf((uint)nOut(), 4), G((uint)nOut())));
@@ -501,6 +519,35 @@ internal sealed class VkGraphModel : IDisposable
                 break;
             }
 
+            case ExecOp.ReduceMean or ExecOp.Reduce:
+            {
+                CValue x = V[n.In[0]];
+                long outer, r, inner;
+                uint kind;
+                if (n.P is ReduceP rp) { (outer, r, inner) = rp.Split(x); kind = (uint)rp.Kind; }
+                else
+                {
+                    // mean over the last axis (the layout pass keeps it innermost)
+                    r = x.Shape[^1];
+                    if (shapeIn(0)[^1] != r) throw new NotSupportedException("Vulkan ReduceMean: last axis not innermost");
+                    outer = x.ElementCount / r; inner = 1; kind = (uint)ReduceKind.Mean;
+                }
+                uint outs = checked((uint)(outer * inner));
+                if (inner == 1 && r >= 128)
+                {
+                    uint gx = Math.Min(outs, 65535u);
+                    output.Add(ND("reduce", [Bind(n.In[0]), Bind(n.Out[0])], PcOf(outs, (uint)r, 1u, kind, 1u),
+                        gx, (outs + gx - 1) / gx, name: "reduce"));
+                }
+                else
+                {
+                    (uint rx, uint ry) = G2(outs);
+                    output.Add(ND("reduce", [Bind(n.In[0]), Bind(n.Out[0])], PcOf(outs, (uint)r, (uint)inner, kind, 0u),
+                        rx, ry, name: "reduce"));
+                }
+                break;
+            }
+
             case ExecOp.Elementwise:
             {
                 var p = (EwP)n.P!;
@@ -513,7 +560,7 @@ internal sealed class VkGraphModel : IDisposable
                 // x op scalar const (and s + x, s - x, s · x): one affine pass a·x + b over the full operand
                 int ak = -1;
                 float sa = 0f, sb = 0f;
-                for (int k = 0; k < 2 && ak < 0 && p.Act == ActivationKind.None; k++)
+                for (int k = 0; k < 2 && ak < 0 && p.Act == ActivationKind.None && p.Op <= EwOp.Div; k++)
                 {
                     if (V[n.In[1 - k]].Floats is not [var c] || V[n.In[k]].Buf < 0 || V[n.In[k]].ElementCount != nOut()
                         || !PhysBroadcastStrides(V[n.In[k]], o).SequenceEqual(ostr)) continue;
@@ -528,6 +575,7 @@ internal sealed class VkGraphModel : IDisposable
                         _ => (0f, 0f),
                     };
                     if (p.Op == EwOp.Div && k == 1) ok = false;   // c / x is not affine
+                    if (p.Op is EwOp.Min or EwOp.Max) ok = false;
                     if (ok) ak = k;
                 }
                 if (ak >= 0)
@@ -679,7 +727,7 @@ internal sealed class VkGraphModel : IDisposable
                     p.Kernel[0] == 3 && p.Kernel[1] == 3 && p.Strides[0] == 2 && p.Strides[1] == 2 ? "conv_k33s2" :
                     p.Kernel[0] == 1 && p.Kernel[1] == 1 && p.Strides[0] == 1 && p.Strides[1] == 1 ? "conv_k11s1" :
                     "conv_gen";
-                if (_dev.ConvDot && F16 && nb == 1 && (p.Act != ActivationKind.HardSwish) && convShader is "conv_k33s1" or "conv_k33s2" && ic % 4 == 0 && oc % 4 == 0)
+                if (DotKernels(_dev, F16) && nb == 1 && (p.Act != ActivationKind.HardSwish) && convShader is "conv_k33s1" or "conv_k33s2" && ic % 4 == 0 && oc % 4 == 0)
                 {
                     // Adreno 750 sweep (ms, 1600x1152 gc+dr): stride 1 at 4 px x 8 oc, stride 2 at 2 px x 8 oc
                     uint tm = p.Strides[1] == 1 ? 4u : 2u, tn = oc % 8 == 0 ? 2u : 1u;
@@ -689,8 +737,9 @@ internal sealed class VkGraphModel : IDisposable
                         [Bind(n.In[0]), Bind(n.In[1], CK.ConvW), B(p.BiasValue, CK.F32), B(p.AddValue), Bind(n.Out[0])],
                         PcOf(ic, ih, iw, oc, oh, ow, (uint)p.Kernel[0], (uint)p.Kernel[1],
                             (uint)p.Strides[0], (uint)p.Strides[1], (uint)p.Pads[0], (uint)p.Pads[1],
-                            flags, 0),
+                            flags | (p.Act == ActivationKind.Swish ? 64u : 0u), 0),
                         gx, (wgs + gx - 1) / gx, name: "conv"));
+                    swishDone = true;
                     break;
                 }
                 output.Add(ND(convShader,
@@ -775,6 +824,18 @@ internal sealed class VkGraphModel : IDisposable
                 uint gflags = (p.TransB ? 1u : 0u) | (p.BiasValue >= 0 ? 2u : 0u)
                     | (act == ActivationKind.Relu ? 4u : 0u)
                     | (act == ActivationKind.Gelu ? 8u : 0u);
+                if (!F16 && DotKernels(_dev, false) && (_dev.ConvDot || m >= 16) && !p.TransB && k % 4 == 0 && nn % 4 == 0
+                    && act is ActivationKind.None or ActivationKind.Relu or ActivationKind.Gelu)
+                {
+                    // fp32 storage: pw_dot (4 x 4 tiles), as fast here as gemm_dot, whose fp32 build of the 4 x 8
+                    // tile miscomputes on Adreno 750 (PP-DocLayoutV4's encoder Gemms; TN = 1 is correct). Off ConvDot
+                    // devices only from 16 rows: SLANet_plus's decode-step Gemms (M = 1) lose on the Radeon 880M
+                    // (table 34 -> 41 ms; tiled gemm for M < 16: 31 ms)
+                    (uint dx, uint dy) = G2((m + 3) / 4 * (nn / 4));
+                    output.Add(ND("pw_dot", [Bind(n.In[0]), Bind(n.In[1]), B(p.BiasValue, CK.F32), B(-1), Bind(n.Out[0])],
+                        PcOf(m, nn, k, (p.BiasValue >= 0 ? 1u : 0u) | (EpiCode(act) << 4)), dx, dy, name: "gemm"));
+                    break;
+                }
                 if (_dev.ConvDot && F16 && !p.TransB && k % 4 == 0 && nn % 8 == 0)
                 {
                     // 4 rows x 8 columns per invocation
@@ -800,12 +861,13 @@ internal sealed class VkGraphModel : IDisposable
                 bool hasAdd = n.In.Length > 1;
                 if (hasAdd) RequireNhwc(n.In[1]);
                 int[] si = nhwcIn(0), so = nhwcOut();
-                uint flags = (p.FuseRelu ? 1u : 0u) | (hasAdd ? 2u : 0u) | (p.AddRelu ? 4u : 0u);
+                uint flags = (p.FuseRelu ? 1u : 0u) | (hasAdd ? 2u : 0u) | (p.AddRelu ? 4u : 0u) | (p.AlignCorners ? 8u : 0u);
                 bool v4 = Vec4 && si[3] % 4 == 0;
+                (uint bx, uint by) = G2((uint)so[1] * (uint)so[2] * (uint)so[3] / (v4 ? 4u : 1u));
                 output.Add(ND(v4 ? "bilinear4" : "bilinear", [Bind(n.In[0]), hasAdd ? Bind(n.In[1]) : B(-1), Bind(n.Out[0])],
                     PcOfF([(uint)si[3], (uint)si[1], (uint)si[2], (uint)so[1], (uint)so[2], flags],
                         p.Scales[2], p.Scales[3]),
-                    G((uint)so[1] * (uint)so[2] * (uint)so[3] / (v4 ? 4u : 1u)), name: "bilinear"));
+                    bx, by, name: "bilinear"));
                 break;
             }
 
@@ -821,7 +883,7 @@ internal sealed class VkGraphModel : IDisposable
                 for (int d = 0; d < 4; d++) pb4[d] = p.Pads[l[d]];
                 output.Add(ND("pad", [Bind(n.In[0]), Bind(n.Out[0])],
                     PcOfF(U(id4[0], id4[1], id4[2], id4[3], od4[0], od4[1], od4[2], od4[3],
-                        pb4[0], pb4[1], pb4[2], pb4[3], p.Mode == PadMode.Reflect ? 1 : 0),
+                        pb4[0], pb4[1], pb4[2], pb4[3], p.Mode switch { PadMode.Reflect => 1, PadMode.Edge => 2, _ => 0 }),
                         p.Value),
                     G((uint)V[n.Out[0]].ElementCount)));
                 break;
@@ -991,6 +1053,72 @@ internal sealed class VkGraphModel : IDisposable
                 break;
             }
 
+            case ExecOp.Unary or ExecOp.Sqrt:
+            {
+                // unary2 modes 4 + UnaryKind (a standalone Sqrt is UnaryKind.Sqrt)
+                var up = n.P as UnaryP ?? new UnaryP { Kind = UnaryKind.Sqrt };
+                (uint ux, uint uy) = G2((uint)nOut());
+                output.Add(ND("unary2", [Bind(n.In[0]), Bind(n.Out[0])], PcOfF([(uint)nOut(), 4u + (uint)up.Kind], up.Arg, 0f), ux, uy));
+                break;
+            }
+
+            case ExecOp.TopK or ExecOp.GatherElements or ExecOp.ScatterElements or ExecOp.Gather or ExecOp.GatherND
+                or ExecOp.ScatterND or ExecOp.ArgMax or ExecOp.OneHot:
+                EmitIndex(n, output);
+                break;
+
+            case ExecOp.Where:
+            {
+                CValue o = V[n.Out[0]];
+                int[] ostr = Strides(Pad4(shapeOut()));
+                int[] cs = PhysBroadcastStrides(V[n.In[0]], o), xs = PhysBroadcastStrides(V[n.In[1]], o), ys = PhysBroadcastStrides(V[n.In[2]], o);
+                (uint ux, uint uy) = G2((uint)nOut());
+                output.Add(ND("where3", [Bind(n.In[0]), Bind(n.In[1]), Bind(n.In[2]), Bind(n.Out[0])],
+                    PcOf(U(nOut(), ostr[0], ostr[1], ostr[2], cs[0], cs[1], cs[2], cs[3], xs[0], xs[1], xs[2], xs[3],
+                        ys[0], ys[1], ys[2], ys[3])), ux, uy));
+                break;
+            }
+
+            case ExecOp.GridSample:
+            {
+                var p = (GridSampleP)n.P!;
+                RequireNhwc(n.In[0]); RequireNhwc(n.Out[0]);
+                CValue gv = V[n.In[1]];
+                if (gv.Layout is { } gl && !Engine.Layout.Equivalent(gv.Shape, gl, Engine.Layout.Identity(4)))
+                    throw new NotSupportedException("Vulkan GridSample: permuted grid");
+                int[] si = nhwcIn(0), so = nhwcOut();
+                uint flags = (p.Nearest ? 1u : 0u) | (p.Border ? 2u : 0u) | (p.AlignCorners ? 4u : 0u);
+                (uint gx, uint gy) = G2((uint)nOut());
+                output.Add(ND("gridsample", [Bind(n.In[0]), Bind(n.In[1]), Bind(n.Out[0])],
+                    PcOf((uint)si[0], (uint)si[3], (uint)si[1], (uint)si[2], (uint)so[1], (uint)so[2], flags), gx, gy));
+                break;
+            }
+
+            case ExecOp.SpaceToBatch or ExecOp.BatchToSpace:
+            {
+                bool toBatch = n.Op == ExecOp.SpaceToBatch;
+                RequireNhwc(n.In[0]); RequireNhwc(n.Out[0]);
+                int[] sp = toBatch ? nhwcIn(0) : nhwcOut(), bt = toBatch ? nhwcOut() : nhwcIn(0);
+                (uint sx, uint sy) = G2((uint)nOut());
+                output.Add(ND("s2b", [Bind(n.In[0]), Bind(n.Out[0])],
+                    PcOf((uint)nOut(), (uint)sp[3], (uint)sp[1], (uint)sp[2], (uint)((BlockP)n.P!).Block,
+                        (uint)bt[1], (uint)bt[2], toBatch ? 0u : 1u), sx, sy));
+                break;
+            }
+
+            case ExecOp.PRelu:
+            {
+                CValue x = V[n.In[0]];
+                int[] l = x.Layout ?? Engine.Layout.Identity(x.Shape.Length);
+                int[] ps = x.PhysShape;
+                uint inner = 1;
+                for (int k = Array.IndexOf(l, 1) + 1; k < ps.Length; k++) inner *= (uint)ps[k];
+                (uint ux, uint uy) = G2((uint)nOut());
+                output.Add(ND("prelu", [Bind(n.In[0]), Bind(n.In[1]), Bind(n.Out[0])],
+                    PcOf((uint)nOut(), (uint)x.Shape[1], inner), ux, uy));
+                break;
+            }
+
             case ExecOp.LeakyRelu or ExecOp.Tanh or ExecOp.Clip:
             {
                 (uint mode, float a, float b) = n.P switch
@@ -1026,9 +1154,7 @@ internal sealed class VkGraphModel : IDisposable
             case ExecOp.Softmax:
             {
                 CValue x = V[n.In[0]];
-                uint len = (uint)x.Shape[^1];
-                if ((uint)shapeIn(0)[^1] != len) throw new NotSupportedException("Vulkan Softmax: last axis not innermost");
-                uint rows = (uint)(x.ElementCount / len);
+                (uint rows, uint len) = SoftmaxRows(x);
                 uint gx = Math.Min(rows, 65535u);
                 output.Add(ND("softmax", [Bind(n.In[0]), Bind(n.Out[0])], PcOf(rows, len),
                     gx, (rows + gx - 1) / gx, name: "softmax"));
@@ -1059,10 +1185,11 @@ internal sealed class VkGraphModel : IDisposable
                 uint m = (uint)a.Shape[^2], k = (uint)a.Shape[^1], nn = (uint)b.Shape[^1];
                 uint batch = (uint)(o.ElementCount / ((long)m * nn));
                 long aBatch = a.ElementCount / ((long)m * k), bBatch = b.ElementCount / ((long)k * nn);
-                if (aBatch != batch || (bBatch != batch && bBatch != 1))
-                    throw new NotSupportedException("Vulkan MatMul: batch broadcast");
+                // one operand shared by every batch (stride 0) or both batched alike
+                if ((aBatch != batch && aBatch != 1) || (bBatch != batch && bBatch != 1))
+                    throw new NotSupportedException("Vulkan MatMul: partial batch broadcast");
                 output.Add(ND("gemm", [Bind(n.In[0]), Bind(n.In[1]), B(-1, CK.F32), Bind(n.Out[0])],
-                    PcOf(m, nn, k, 0u, m * k, bBatch == 1 ? 0u : k * nn, m * nn),
+                    PcOf(m, nn, k, 0u, aBatch == 1 ? 0u : m * k, bBatch == 1 ? 0u : k * nn, m * nn),
                     (nn + 63) / 64, (m + 63) / 64, batch, name: "matmul"));
                 break;
             }
@@ -1224,10 +1351,41 @@ internal sealed class VkGraphModel : IDisposable
     [MethodImpl(MethodImplCompat.AggressiveOptimization)]
     public void Release()
     {
-        if (Interlocked.Decrement(ref _refs) == 0) _store.Release();
+        if (Interlocked.Decrement(ref _refs) == 0)
+        {
+            if (_bodies is { } bodies) foreach (VkGraphModel g in bodies.Values) g.Release();
+            _store.Release();
+        }
+    }
+
+    private Dictionary<ExecNode, VkGraphModel>? _bodies;
+
+    /// <summary>A loop body's graph (same storage precision as this graph), built once per graph.</summary>
+    internal VkGraphModel BodyGraph(ExecNode node, LoopP p)
+    {
+        _bodies ??= new Dictionary<ExecNode, VkGraphModel>();
+        if (!_bodies.TryGetValue(node, out VkGraphModel? g))
+        {
+            g = new VkGraphModel(_dev, p.Body ?? throw new NotSupportedException("Loop body without a plan."), F16);
+            _bodies[node] = g;
+        }
+        return g;
     }
 
     /// <summary>The plan this graph was compiled from (arena offsets, I/O values).</summary>
     public ExecPlan Plan => _plan;
     public void Dispose() => Release();
+        /// <summary>Softmax length / row count on the stored layout: the logical last axis (size-1 dims around it are
+        /// free) must be contiguous in storage, i.e. at its physical position every dim after it is 1.</summary>
+        private static (uint rows, uint len) SoftmaxRows(CValue x)
+        {
+            int[] l = x.Layout ?? Engine.Layout.Identity(x.Shape.Length);
+            int[] ps = x.PhysShape;
+            int pos = Array.IndexOf(l, x.Shape.Length - 1);
+            uint len = (uint)ps[pos];
+            for (int d = pos + 1; d < ps.Length; d++)
+                if (ps[d] != 1) throw new NotSupportedException("Softmax: the last axis is not contiguous in storage");
+            return ((uint)(x.ElementCount / len), len);
+        }
+
 }

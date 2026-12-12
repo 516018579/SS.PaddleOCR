@@ -157,7 +157,7 @@ internal sealed class MtlConstStore
 /// buffers. Activations and packed weights are stored as fp16; all shader math
 /// is fp32; conv bias and LayerNorm params stay fp32.
 /// </summary>
-internal sealed class MtlGraphModel : IDisposable
+internal sealed partial class MtlGraphModel : IDisposable
 {
     private readonly MtlDevice _dev;
     private readonly ExecPlan _plan;
@@ -168,20 +168,35 @@ internal sealed class MtlGraphModel : IDisposable
     internal readonly MtlBuffer Dummy;        // 64B zero buffer for unused bindings
     internal readonly MtlDispatch[] Dispatches;
     internal readonly ulong ConstBytes;
-    /// <summary>Activations + weights stored as float16 (fp32 math in every shader).</summary>
-    internal const bool F16 = true;
+    /// <summary>Activations + weights stored as float16 (fp32 math in every shader); false = the fp32 storage
+    /// variant (the same MSL compiled with half -> float, for plans with <see cref="ExecPlan.ExactStorage"/>).</summary>
+    internal readonly bool F16;
     /// <summary>Bytes per stored activation element.</summary>
-    public int Es => 2;
+    public int Es => F16 ? 2 : 4;
+
+    /// <summary>Arena bytes a session needs: the plan's values plus the transient scratch region.</summary>
+    internal ulong ArenaBytes => _scratchOff + _scratchBytes;
+    private readonly ulong _scratchOff;
+    private ulong _scratchBytes;
+
+    /// <summary>Transient arena space past the plan's values; one region, reused by every dispatch pair.</summary>
+    private MtlBind Scratch(ulong bytes)
+    {
+        _scratchBytes = Math.Max(_scratchBytes, bytes);
+        return new MtlBind(MtlSlot.Arena, _scratchOff, bytes);
+    }
 
 
     /// <param name="dev">device the graph is built on.</param>
     /// <param name="plan">compiled plan to lower.</param>
     /// <param name="constKey">Sharing key for the const store (the source model): graphs of the
     /// same model at other sizes reuse its uploaded weights. Null = private store.</param>
-    internal MtlGraphModel(MtlDevice dev, ExecPlan plan, object? constKey = null)
+    /// <param name="f16">fp16 storage (the default); false compiles the fp32-storage variant.</param>
+    internal MtlGraphModel(MtlDevice dev, ExecPlan plan, object? constKey = null, bool f16 = true)
     {
         _dev = dev;
         _plan = plan;
+        F16 = f16;
         if (!plan.Nhwc) throw new NotSupportedException("Metal backend requires a layout-planned (NHWC) plan.");
 
         // ---- consts: per-consumer packing ----
@@ -221,6 +236,9 @@ internal sealed class MtlGraphModel : IDisposable
                     Need(n.In[1], CK.ConvTW);
                     Need(tp.BiasValue, CK.F32);
                     break;
+                case TopKP or IndexP or ArgP or OneHotP:
+                    foreach (var (iv, f32) in IndexConsts(n)) Need(iv, f32 ? CK.F32 : CK.Raw);
+                    break;
                 default:
                     foreach (int iv in n.In) Need(iv, CK.Raw);
                     break;
@@ -233,13 +251,15 @@ internal sealed class MtlGraphModel : IDisposable
                 throw new NotSupportedException($"Metal: const '{cv.Name}' with non-identity layout");
         }
         var items = need.Select(x => (plan.Values[x.v].Floats!, x.k.Id, plan.Values[x.v].Shape)).ToArray();
-        _store = MtlConstStore.Acquire(dev, constKey);
-        var placed = _store.Place(items, miss => GpuPack.Build(plan, miss.Select(i => need[i]).ToList(), true));
+        // fp16 and fp32 graphs of one model keep separate stores (the packed bytes differ)
+        _store = MtlConstStore.Acquire(dev, constKey is null || f16 ? constKey : (constKey, "f32"));
+        var placed = _store.Place(items, miss => GpuPack.Build(plan, miss.Select(i => need[i]).ToList(), f16));
         for (int i = 0; i < need.Count; i++) _constOff[need[i]] = placed[i];
         Consts = _store.Primary;
         Dummy = _store.Dummy;
         ConstBytes = _store.Bytes;
 
+        _scratchOff = ((ulong)plan.ArenaFloats * (ulong)Es + 255) & ~255UL;
         var disps = new List<MtlDispatch>();
         NodeRanges = new (int start, int count)[plan.Nodes.Length];
         for (int i = 0; i < plan.Nodes.Length; i++)
@@ -405,6 +425,9 @@ internal sealed class MtlGraphModel : IDisposable
 
         switch (n.Op)
         {
+            case ExecOp.Loop:
+                // run by the session between dispatch segments (VkLoop / MtlLoop)
+                yield break;
             case ExecOp.Copy:
                 yield return ND("unary", [Bind(n.In[0]), Bind(n.Out[0])],
                     PcOf((uint)nOut(), 4), G((uint)nOut()));
@@ -422,6 +445,26 @@ internal sealed class MtlGraphModel : IDisposable
                 break;
             }
 
+            case ExecOp.ReduceMean or ExecOp.Reduce:
+            {
+                CValue x = V[n.In[0]];
+                long outer, r, inner;
+                uint kind;
+                if (n.P is ReduceP rp) { (outer, r, inner) = rp.Split(x); kind = (uint)rp.Kind; }
+                else
+                {
+                    r = x.Shape[^1];
+                    if (shapeIn(0)[^1] != r) throw new NotSupportedException("Metal ReduceMean: last axis not innermost");
+                    outer = x.ElementCount / r; inner = 1; kind = (uint)ReduceKind.Mean;
+                }
+                uint outs = checked((uint)(outer * inner));
+                if (inner == 1 && r >= 64)   // one simdgroup per row, 8 rows per threadgroup
+                    yield return ND("reduce_rows", [Bind(n.In[0]), Bind(n.Out[0])], PcOf(outs, (uint)r, 1u, kind), (outs + 7) / 8, name: "reduce");
+                else
+                    yield return ND("reduce", [Bind(n.In[0]), Bind(n.Out[0])], PcOf(outs, (uint)r, (uint)inner, kind), G(outs), name: "reduce");
+                break;
+            }
+
             case ExecOp.Elementwise:
             {
                 var p = (EwP)n.P!;
@@ -434,7 +477,7 @@ internal sealed class MtlGraphModel : IDisposable
                 // x op scalar const (and s + x, s - x, s · x): one affine pass a·x + b over the full operand
                 int ak = -1;
                 float sa = 0f, sb = 0f;
-                for (int k = 0; k < 2 && ak < 0 && p.Act == ActivationKind.None; k++)
+                for (int k = 0; k < 2 && ak < 0 && p.Act == ActivationKind.None && p.Op <= EwOp.Div; k++)
                 {
                     if (V[n.In[1 - k]].Floats is not [var c] || V[n.In[k]].Buf < 0 || V[n.In[k]].ElementCount != nOut()
                         || !PhysBroadcastStrides(V[n.In[k]], o).SequenceEqual(ostr)) continue;
@@ -449,6 +492,7 @@ internal sealed class MtlGraphModel : IDisposable
                         _ => (0f, 0f),
                     };
                     if (p.Op == EwOp.Div && k == 1) ok = false;   // c / x is not affine
+                    if (p.Op is EwOp.Min or EwOp.Max) ok = false;
                     if (ok) ak = k;
                 }
                 if (ak >= 0)
@@ -464,11 +508,26 @@ internal sealed class MtlGraphModel : IDisposable
                         PcOf((uint)(nOut() / 4), (uint)p.Op, act), G((uint)(nOut() / 4)));
                     break;
                 }
+                // one dense operand and one per-(image, channel) vector ([n,h,w,c] op [n,1,1,c], the
+                // squeeze-excitation scale): vec4 over channels instead of the generic strided path
+                if (os[3] % 4 == 0)
+                    for (int k = 0; k < 2; k++)
+                    {
+                        int[] dstr = k == 0 ? astr : bstr, vstr = k == 0 ? bstr : astr;
+                        if (!dstr.SequenceEqual(ostr) || vstr[1] != 0 || vstr[2] != 0 || vstr[3] != 1 || vstr[0] % 4 != 0
+                            || (os[1] == 1 && os[2] == 1)) continue;
+                        uint hwc4 = (uint)((long)os[1] * os[2] * os[3] / 4);
+                        yield return ND("ew2c4", [Bind(n.In[k]), Bind(n.In[1 - k]), Bind(n.Out[0])],
+                            PcOf((uint)(nOut() / 4), (uint)(os[3] / 4), hwc4, (uint)(vstr[0] / 4), (uint)p.Op, act, (uint)k),
+                            G((uint)(nOut() / 4)), name: "ew2");
+                        goto ewDone;
+                    }
                 yield return ND("ew2", [Bind(n.In[0]), Bind(n.In[1]), Bind(n.Out[0])],
                     PcOf(U(nOut(), ostr[0], ostr[1], ostr[2],
                         astr[0], astr[1], astr[2], astr[3],
                         bstr[0], bstr[1], bstr[2], bstr[3], (int)p.Op, (int)act)),
                     G((uint)nOut()));
+            ewDone:
                 break;
             }
 
@@ -566,9 +625,7 @@ internal sealed class MtlGraphModel : IDisposable
             case ExecOp.Softmax:
             {
                 CValue x = V[n.In[0]];
-                uint len = (uint)x.Shape[^1];
-                if ((uint)shapeIn(0)[^1] != len) throw new NotSupportedException("Metal Softmax: last axis not innermost");
-                uint rows = (uint)(x.ElementCount / len);
+                (uint rows, uint len) = SoftmaxRows(x);
                 yield return ND("softmax", [Bind(n.In[0]), Bind(n.Out[0])], PcOf(rows, len), (rows + 7) / 8, name: "softmax");
                 break;
             }
@@ -584,10 +641,11 @@ internal sealed class MtlGraphModel : IDisposable
                 uint m = (uint)a.Shape[^2], k = (uint)a.Shape[^1], nn = (uint)b.Shape[^1];
                 uint batch = (uint)(o.ElementCount / ((long)m * nn));
                 long aBatch = a.ElementCount / ((long)m * k), bBatch = b.ElementCount / ((long)k * nn);
-                if (aBatch != batch || (bBatch != batch && bBatch != 1))
-                    throw new NotSupportedException("Metal MatMul: batch broadcast");
+                // one operand shared by every batch (stride 0) or both batched alike
+                if ((aBatch != batch && aBatch != 1) || (bBatch != batch && bBatch != 1))
+                    throw new NotSupportedException("Metal MatMul: partial batch broadcast");
                 yield return ND("gemm", [Bind(n.In[0]), Bind(n.In[1]), B(-1, CK.F32), Bind(n.Out[0])],
-                    PcOf(m, nn, k, 0u, m * k, bBatch == 1 ? 0u : k * nn, m * nn),
+                    PcOf(m, nn, k, 0u, aBatch == 1 ? 0u : m * k, bBatch == 1 ? 0u : k * nn, m * nn),
                     (nn + 63) / 64, (m + 63) / 64, batch, name: "matmul");
                 break;
             }
@@ -659,7 +717,7 @@ internal sealed class MtlGraphModel : IDisposable
                 bool hasAdd = n.In.Length > 1;
                 if (hasAdd) RequireNhwc(n.In[1]);
                 int[] si = nhwcIn(0), so = nhwcOut();
-                uint flags = (p.FuseRelu ? 1u : 0u) | (hasAdd ? 2u : 0u) | (p.AddRelu ? 4u : 0u);
+                uint flags = (p.FuseRelu ? 1u : 0u) | (hasAdd ? 2u : 0u) | (p.AddRelu ? 4u : 0u) | (p.AlignCorners ? 8u : 0u);
                 bool v4 = si[3] % 4 == 0;
                 yield return ND(v4 ? "bilinear4" : "bilinear", [Bind(n.In[0]), hasAdd ? Bind(n.In[1]) : B(-1), Bind(n.Out[0])],
                     PcOfF([(uint)si[3], (uint)si[1], (uint)si[2], (uint)so[1], (uint)so[2], flags],
@@ -680,7 +738,7 @@ internal sealed class MtlGraphModel : IDisposable
                 for (int d = 0; d < 4; d++) pb4[d] = p.Pads[l[d]];
                 yield return ND("pad", [Bind(n.In[0]), Bind(n.Out[0])],
                     PcOfF(U(id4[0], id4[1], id4[2], id4[3], od4[0], od4[1], od4[2], od4[3],
-                        pb4[0], pb4[1], pb4[2], pb4[3], p.Mode == PadMode.Reflect ? 1 : 0),
+                        pb4[0], pb4[1], pb4[2], pb4[3], p.Mode switch { PadMode.Reflect => 1, PadMode.Edge => 2, _ => 0 }),
                         p.Value),
                     G((uint)V[n.Out[0]].ElementCount));
                 break;
@@ -718,6 +776,67 @@ internal sealed class MtlGraphModel : IDisposable
                 break;
             }
 
+            case ExecOp.Unary or ExecOp.Sqrt:
+            {
+                // unary2 modes 4 + UnaryKind (a standalone Sqrt is UnaryKind.Sqrt)
+                var up = n.P as UnaryP ?? new UnaryP { Kind = UnaryKind.Sqrt };
+                yield return ND("unary2", [Bind(n.In[0]), Bind(n.Out[0])], PcOfF([(uint)nOut(), 4u + (uint)up.Kind], up.Arg, 0f), G((uint)nOut()));
+                break;
+            }
+
+            case ExecOp.TopK or ExecOp.GatherElements or ExecOp.ScatterElements or ExecOp.Gather or ExecOp.GatherND
+                or ExecOp.ScatterND or ExecOp.ArgMax or ExecOp.OneHot:
+                foreach (MtlDispatch d in EmitIndex(n)) yield return d;
+                break;
+
+            case ExecOp.Where:
+            {
+                CValue o = V[n.Out[0]];
+                int[] ostr = Strides(Pad4(shapeOut()));
+                int[] cs = PhysBroadcastStrides(V[n.In[0]], o), xs = PhysBroadcastStrides(V[n.In[1]], o), ys = PhysBroadcastStrides(V[n.In[2]], o);
+                yield return ND("where3", [Bind(n.In[0]), Bind(n.In[1]), Bind(n.In[2]), Bind(n.Out[0])],
+                    PcOf(U(nOut(), ostr[0], ostr[1], ostr[2], cs[0], cs[1], cs[2], cs[3], xs[0], xs[1], xs[2], xs[3],
+                        ys[0], ys[1], ys[2], ys[3])), G((uint)nOut()));
+                break;
+            }
+
+            case ExecOp.GridSample:
+            {
+                var p = (GridSampleP)n.P!;
+                RequireNhwc(n.In[0]); RequireNhwc(n.Out[0]);
+                CValue gv = V[n.In[1]];
+                if (gv.Layout is { } gl && !Engine.Layout.Equivalent(gv.Shape, gl, Engine.Layout.Identity(4)))
+                    throw new NotSupportedException("Metal GridSample: permuted grid");
+                int[] si = nhwcIn(0), so = nhwcOut();
+                uint flags = (p.Nearest ? 1u : 0u) | (p.Border ? 2u : 0u) | (p.AlignCorners ? 4u : 0u);
+                yield return ND("gridsample", [Bind(n.In[0]), Bind(n.In[1]), Bind(n.Out[0])],
+                    PcOf((uint)si[0], (uint)si[3], (uint)si[1], (uint)si[2], (uint)so[1], (uint)so[2], flags), G((uint)nOut()));
+                break;
+            }
+
+            case ExecOp.SpaceToBatch or ExecOp.BatchToSpace:
+            {
+                bool toBatch = n.Op == ExecOp.SpaceToBatch;
+                RequireNhwc(n.In[0]); RequireNhwc(n.Out[0]);
+                int[] sp = toBatch ? nhwcIn(0) : nhwcOut(), bt = toBatch ? nhwcOut() : nhwcIn(0);
+                yield return ND("s2b", [Bind(n.In[0]), Bind(n.Out[0])],
+                    PcOf((uint)nOut(), (uint)sp[3], (uint)sp[1], (uint)sp[2], (uint)((BlockP)n.P!).Block,
+                        (uint)bt[1], (uint)bt[2], toBatch ? 0u : 1u), G((uint)nOut()));
+                break;
+            }
+
+            case ExecOp.PRelu:
+            {
+                CValue x = V[n.In[0]];
+                int[] l = x.Layout ?? Engine.Layout.Identity(x.Shape.Length);
+                int[] ps = x.PhysShape;
+                uint inner = 1;
+                for (int k = Array.IndexOf(l, 1) + 1; k < ps.Length; k++) inner *= (uint)ps[k];
+                yield return ND("prelu", [Bind(n.In[0]), Bind(n.In[1]), Bind(n.Out[0])],
+                    PcOf((uint)nOut(), (uint)x.Shape[1], inner), G((uint)nOut()));
+                break;
+            }
+
             case ExecOp.LeakyRelu or ExecOp.Tanh or ExecOp.Clip:
             {
                 (uint mode, float a, float b) = n.P switch
@@ -747,21 +866,19 @@ internal sealed class MtlGraphModel : IDisposable
             {
                 // SliceP.Axes are physical after the layout pass
                 var p = (SliceP)n.P!;
-                int[] is4 = Pad4(shapeIn(0)), os4 = Pad4(shapeOut());
-                int[] ostr = Strides(os4), istr = Strides(is4);
-                uint[] st = [0, 0, 0, 0], sp = [1, 1, 1, 1];
-                int shift = 4 - shapeIn(0).Length;
+                int[] is6 = Pad6(shapeIn(0)), os6 = Pad6(shapeOut());
+                int[] ostr = Strides6(os6), istr = Strides6(is6);
+                uint[] pc = new uint[24];
+                pc[0] = (uint)nOut();
+                for (int k = 0; k < 5; k++) pc[1 + k] = (uint)ostr[k];
+                for (int k = 0; k < 6; k++) { pc[12 + k] = 1; pc[18 + k] = (uint)istr[k]; }
+                int shift = 6 - shapeIn(0).Length;
                 for (int i = 0; i < p.Axes.Length; i++)
                 {
-                    st[p.Axes[i] + shift] = (uint)p.Starts[i];
-                    sp[p.Axes[i] + shift] = (uint)p.Steps[i];
+                    pc[6 + p.Axes[i] + shift] = (uint)p.Starts[i];
+                    pc[12 + p.Axes[i] + shift] = (uint)p.Steps[i];
                 }
-                yield return ND("slice", [Bind(n.In[0]), Bind(n.Out[0])],
-                    PcOf(U(nOut(), ostr[0], ostr[1], ostr[2],
-                        (int)st[0], (int)st[1], (int)st[2], (int)st[3],
-                        (int)sp[0], (int)sp[1], (int)sp[2], (int)sp[3],
-                        istr[0], istr[1], istr[2], istr[3])),
-                    G((uint)nOut()));
+                yield return ND("slice", [Bind(n.In[0]), Bind(n.Out[0])], PcOf(pc), G((uint)nOut()));
                 break;
             }
 
@@ -780,9 +897,17 @@ internal sealed class MtlGraphModel : IDisposable
                     int cnt = checked((int)V[iv].ElementCount);
                     if (cnt > 0)
                     {
-                        yield return ND("concat_ax", [Bind(iv), Bind(n.Out[0])],
-                            PcOf((uint)cnt, (uint)inner, (uint)ishape[axis], (uint)dstAxis, (uint)axisOff),
-                            G((uint)cnt));
+                        // half4 copies when the 4-element groups never straddle the axis boundary
+                        int q = inner % 4 == 0 ? 1 : inner == 1 && ishape[axis] % 4 == 0 && dstAxis % 4 == 0 && axisOff % 4 == 0 ? 2 : 0;
+                        if (q != 0 && cnt % 4 == 0)
+                            yield return ND("concat_ax4", [Bind(iv), Bind(n.Out[0])],
+                                PcOf((uint)(cnt / 4), (uint)(q == 1 ? inner / 4 : 1), (uint)(q == 2 ? ishape[axis] / 4 : ishape[axis]),
+                                    (uint)(q == 2 ? dstAxis / 4 : dstAxis), (uint)(q == 2 ? axisOff / 4 : axisOff)),
+                                G((uint)(cnt / 4)), name: "concat_ax");
+                        else
+                            yield return ND("concat_ax", [Bind(iv), Bind(n.Out[0])],
+                                PcOf((uint)cnt, (uint)inner, (uint)ishape[axis], (uint)dstAxis, (uint)axisOff),
+                                G((uint)cnt));
                     }
                     axisOff += ishape[axis];
                 }
@@ -844,9 +969,16 @@ internal sealed class MtlGraphModel : IDisposable
                 int[] si = nhwcIn(0);
                 uint hw = (uint)si[1] * (uint)si[2], c = (uint)si[3], r = (uint)V[n.In[1]].Shape[0];
                 uint gflags = (p.B1 >= 0 ? 1u : 0u) | (p.B2 >= 0 ? 2u : 0u) | (p.Act1 == ActivationKind.Relu ? 4u : 0u) | (p.Hard ? 8u : 0u);
-                yield return ND("se_gate",
-                    [Bind(n.In[0]), Bind(n.In[1], CK.F32), B(p.B1, CK.F32), Bind(n.In[2], CK.F32), B(p.B2, CK.F32), Bind(n.Out[0])],
-                    PcOfF([c, r, hw, gflags], 1f / hw, p.Alpha, p.Beta, p.Offset), (uint)si[0], name: "se_gate");
+                // pass 1: gap_part's per-chunk channel sums over many threadgroups (one threadgroup per
+                // image left most of the GPU idle on detection-size planes); pass 2: means + both FC layers
+                // + gate, one threadgroup per image (as on Vulkan)
+                uint chunks = Math.Min((hw + 255) / 256, 1024u), per = (hw + chunks - 1) / chunks;
+                chunks = (hw + per - 1) / per;
+                MtlBind part = Scratch((ulong)si[0] * chunks * c * 4);
+                yield return ND("gap_part", [Bind(n.In[0]), part], PcOf(c, hw, per), (c + 63) / 64, chunks, (uint)si[0], name: "se_gate");
+                yield return ND("se_gate_part",
+                    [part, Bind(n.In[1], CK.F32), B(p.B1, CK.F32), Bind(n.In[2], CK.F32), B(p.B2, CK.F32), Bind(n.Out[0])],
+                    PcOfF([c, r, chunks, gflags], 1f / hw, p.Alpha, p.Beta, p.Offset), (uint)si[0], name: "se_gate");
                 break;
             }
 
@@ -886,7 +1018,7 @@ internal sealed class MtlGraphModel : IDisposable
     public MtlDispatch Dispatch(ExecNode n, string shader, MtlBind[] binds, byte[] pc, uint gx, uint gy = 1, uint gz = 1,
         Assembly? owner = null) => new()
     {
-        Pipe = _dev.Pipe(shader, owner),
+        Pipe = _dev.Pipe(shader, owner, f32: !F16),
         Pc = pc, Binds = binds, Gx = gx, Gy = gy, Gz = gz,
         Name = $"{shader}({n.Name})",
     };
@@ -902,6 +1034,22 @@ internal sealed class MtlGraphModel : IDisposable
         CValue cv = _plan.Values[v];
         if (cv.Shape.Length != 4 || !Engine.Layout.Equivalent(cv.Shape, cv.Layout ?? Engine.Layout.Identity(4), Engine.Layout.Nhwc))
             throw new NotSupportedException($"Metal: '{cv.Name}' expected NHWC storage, got {Engine.Layout.Str(cv.Layout)}");
+    }
+
+    /// <summary>Right-aligned rank-6 shape (leading 1s), for the rank &lt;= 6 kernels (slice).</summary>
+    private static int[] Pad6(int[] s)
+    {
+        if (s.Length > 6) throw new NotSupportedException($"Metal: rank {s.Length} > 6");
+        int[] r = [1, 1, 1, 1, 1, 1];
+        s.CopyTo(r, 6 - s.Length);
+        return r;
+    }
+
+    private static int[] Strides6(int[] shape6)
+    {
+        int[] s = new int[6]; s[5] = 1;
+        for (int i = 4; i >= 0; i--) s[i] = s[i + 1] * shape6[i + 1];
+        return s;
     }
 
     // pad a shape to rank 4 with leading 1s
@@ -953,12 +1101,43 @@ internal sealed class MtlGraphModel : IDisposable
             if (Interlocked.CompareExchange(ref _refs, r + 1, r) == r) return true;
         }
     }
+    private Dictionary<ExecNode, MtlGraphModel>? _bodies;
+
+    /// <summary>A loop body's graph (same storage precision as this graph), built once per graph.</summary>
+    internal MtlGraphModel BodyGraph(ExecNode node, LoopP p)
+    {
+        _bodies ??= new Dictionary<ExecNode, MtlGraphModel>();
+        if (!_bodies.TryGetValue(node, out MtlGraphModel? g))
+        {
+            g = new MtlGraphModel(_dev, p.Body ?? throw new NotSupportedException("Loop body without a plan."), f16: F16);
+            _bodies[node] = g;
+        }
+        return g;
+    }
+
     public void Release()
     {
-        if (Interlocked.Decrement(ref _refs) == 0) _store.Release();
+        if (Interlocked.Decrement(ref _refs) == 0)
+        {
+            if (_bodies is { } bodies) foreach (MtlGraphModel g in bodies.Values) g.Release();
+            _store.Release();
+        }
     }
 
     /// <summary>The plan this graph was compiled from (arena offsets, I/O values).</summary>
     public ExecPlan Plan => _plan;
     public void Dispose() => Release();
+        /// <summary>Softmax length / row count on the stored layout: the logical last axis (size-1 dims around it are
+        /// free) must be contiguous in storage, i.e. at its physical position every dim after it is 1.</summary>
+        private static (uint rows, uint len) SoftmaxRows(CValue x)
+        {
+            int[] l = x.Layout ?? Engine.Layout.Identity(x.Shape.Length);
+            int[] ps = x.PhysShape;
+            int pos = Array.IndexOf(l, x.Shape.Length - 1);
+            uint len = (uint)ps[pos];
+            for (int d = pos + 1; d < ps.Length; d++)
+                if (ps[d] != 1) throw new NotSupportedException("Softmax: the last axis is not contiguous in storage");
+            return ((uint)(x.ElementCount / len), len);
+        }
+
 }

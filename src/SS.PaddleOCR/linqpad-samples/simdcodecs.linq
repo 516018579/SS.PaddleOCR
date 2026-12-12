@@ -1,7 +1,7 @@
 <Query Kind="Program">
   <NuGetReference>SS.PaddleOCR</NuGetReference>
   <NuGetReference>SS.PaddleOCR.Models.ChineseV6Tiny</NuGetReference>
-  <NuGetReference Version="2.0.0" Prerelease="true">Sdcb.SimdCodecs</NuGetReference>
+  <NuGetReference Version="2.1.0">Sdcb.SimdCodecs</NuGetReference>
   <Namespace>Sdcb.SimdCodecs</Namespace>
   <Namespace>Sdcb.SimdCodecs.Abstractions</Namespace>
   <Namespace>SS.PaddleOCR</Namespace>

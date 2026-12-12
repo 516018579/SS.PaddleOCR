@@ -40,3 +40,6 @@ nupkgs/
 
 # DSH harness sidecar
 .dsh/
+
+# 上游参考仓库的本机克隆（sdcb/SimdPaddleOCR、Sdcb.SimdOnnx），只用于 diff/对照
+_upstream/

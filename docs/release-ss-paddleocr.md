@@ -222,3 +222,18 @@ YAML 会给需要保护的标量加单引号（`'!'`、`'"'`、`'#'`、`','`、`
 **1.0.2 已于 2026-11-28T16:01:27Z 发布**：dry run [`46162649037`](https://github.com/516018579/SS.PaddleOCR/actions/runs/46162649037)（日志确认打的是 1.0.2、`WhatIf: nothing was pushed`），
 真推 [`46162779819`](https://github.com/516018579/SS.PaddleOCR/actions/runs/46162779819)（`pushing SS.PaddleOCR.Models.KoreanV5Mobile.1.0.2.nupkg` → `Your package was pushed`，其 `.snupkg` 同样）。
 同一次 run 里其余 6 个包因 `--skip-duplicate` 全部 `already exists` 跳过。用户此前曾选「先不发」，2026-11-28 改口「发上去」。
+## 1.1.0：同步上游 3.0.0（2026-12-12）
+
+本次只升核心包 `SS.PaddleOCR` 到 **1.1.0**，其余 6 个包版本不变（`pack/publish` 会照常打出来，
+nuget.org 上已存在同版本时发布脚本自动跳过）。
+
+- 引擎（`external/SimdOnnx` 源码内嵌）与核心代码同步到上游 `sdcb/SimdPaddleOCR` **3.0.0**：
+  整页方向分类、版面分析（PP-DocLayoutV3 / PP-DocLayoutV4）、表格分类（PP-LCNet table_cls）与
+  SLANet_plus 表格结构识别（输出 HTML）、UVDoc 文档矫正、印章检测+矫正+识别、PP-OCRv5 多语种识别、
+  CTC 字符过滤 / 空格间隔 / 双向文本（阿拉伯语等）。
+- 保留本分支自己的方向双读校验：`PaddleOcrOptions.VerifyFlipsByRecognition`（默认开）与
+  `FlipVerifyMinClassifierScore`，分类器判 180° 时撤翻再识别一次取高分一侧。
+- 测试：上游 `UnitTests` 套件与 `test/assets/v3` 全量移植过来；`dotnet test` 169 通过、1 跳过
+  （Vulkan 掉卡恢复测试照旧用 Skip）。
+- 核心包体积 565 KB → 1.49 MB（v3 代码与内嵌引擎变大）。
+- 打包与推送命令与之前完全相同，版本号由 `Directory.Build.props` 与 `build/00-common.linq` 决定。
